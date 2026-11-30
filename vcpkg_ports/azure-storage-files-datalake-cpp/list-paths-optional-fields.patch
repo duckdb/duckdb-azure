@@ -1,0 +1,39 @@
+ListPaths: accept path entries without contentLength, owner, group or permissions, as
+OneLake lists some directories (fix from Azure/azure-sdk-for-cpp#7452, first released in
+azure-storage-files-datalake-cpp 12.18.0-beta.1). Drop this patch once vcpkg.json resolves
+datalake 12.18.0 or later.
+
+diff --git a/sdk/storage/azure-storage-files-datalake/src/rest_client.cpp b/sdk/storage/azure-storage-files-datalake/src/rest_client.cpp
+--- a/sdk/storage/azure-storage-files-datalake/src/rest_client.cpp
++++ b/sdk/storage/azure-storage-files-datalake/src/rest_client.cpp
+@@ -107,12 +107,24 @@ namespace Azure { namespace Storage { namespace Files { namespace DataLake {
+           }
+           vectorElement2.LastModified = DateTime::Parse(
+               var0["lastModified"].get<std::string>(), Azure::DateTime::DateFormat::Rfc1123);
+-          vectorElement2.FileSize = var0["contentLength"].is_number_integer()
+-              ? var0["contentLength"].get<std::int64_t>()
+-              : std::stoll(var0["contentLength"].get<std::string>());
+-          vectorElement2.Owner = var0["owner"].get<std::string>();
+-          vectorElement2.Group = var0["group"].get<std::string>();
+-          vectorElement2.Permissions = var0["permissions"].get<std::string>();
++          if (var0.count("contentLength") != 0)
++          {
++            vectorElement2.FileSize = var0["contentLength"].is_number_integer()
++                ? var0["contentLength"].get<std::int64_t>()
++                : std::stoll(var0["contentLength"].get<std::string>());
++          }
++          if (var0.count("owner") != 0)
++          {
++            vectorElement2.Owner = var0["owner"].get<std::string>();
++          }
++          if (var0.count("group") != 0)
++          {
++            vectorElement2.Group = var0["group"].get<std::string>();
++          }
++          if (var0.count("permissions") != 0)
++          {
++            vectorElement2.Permissions = var0["permissions"].get<std::string>();
++          }
+           if (var0.count("EncryptionScope") != 0)
+           {
+             vectorElement2.EncryptionScope = var0["EncryptionScope"].get<std::string>();
