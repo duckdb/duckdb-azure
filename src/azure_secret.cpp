@@ -2,11 +2,13 @@
 
 #include "azure_dfs_filesystem.hpp"
 #include "azure_storage_account_client.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/settings.hpp"
 
 #include <azure/identity/azure_cli_credential.hpp>
 #include <azure/identity/chained_token_credential.hpp>
@@ -106,6 +108,11 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromCredentialChain(ClientContext
 		auto token_scope_value = result->TryGetValue("token_scope");
 		if (!token_scope_value.IsNull()) {
 			token_scope = token_scope_value.ToString();
+		}
+		// The chain reads local credentials and makes network requests outside of DuckDB's file systems
+		if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+			throw PermissionException("Azure credential_chain secrets with REFRESH 'auto' cannot be created when external "
+			                          "access is disabled (enable_external_access)");
 		}
 		auto access_token = FetchAzureAccessToken(context, *result, token_scope);
 		result->secret_map["token"] = Value(access_token.token);
