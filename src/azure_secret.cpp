@@ -111,8 +111,9 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromCredentialChain(ClientContext
 		}
 		// The chain reads local credentials and makes network requests outside of DuckDB's file systems
 		if (!Settings::Get<EnableExternalAccessSetting>(context)) {
-			throw PermissionException("Azure credential_chain secrets with REFRESH 'auto' cannot be created when external "
-			                          "access is disabled (enable_external_access)");
+			throw PermissionException(
+			    "Azure credential_chain secrets with REFRESH 'auto' cannot be created when external "
+			    "access is disabled (enable_external_access)");
 		}
 		auto access_token = FetchAzureAccessToken(context, *result, token_scope);
 		result->secret_map["token"] = Value(access_token.token);
