@@ -372,7 +372,8 @@ def main(shell, extension):
         sql = SETUP.format(extension=extension, port=blob_port) + case["sql"].replace("{port}", str(blob_port))
         try:
             run = subprocess.run(
-                [shell, "-unsigned", "-csv", "-noheader"],
+                # -no-agent: a failed run through a pipe would otherwise end with a hint on stderr
+                [shell, "-unsigned", "-no-agent", "-csv", "-noheader"],
                 input=sql,
                 env=env,
                 capture_output=True,
