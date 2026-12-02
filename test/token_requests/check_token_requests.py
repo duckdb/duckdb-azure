@@ -34,6 +34,7 @@ CREATE SECRET mi (TYPE azure, PROVIDER managed_identity, ACCOUNT_NAME 'acct', EN
 #   tokens   -- number of token requests IMDS may see
 #   throttle -- IMDS answers this many requests with 429 before it serves a token
 #   resources -- if given, the resource of each token request, in order
+#   answer   -- fields that IMDS sets in its token answer
 CASES = [
     dict(
         name="one query over three files fetches one token",
@@ -144,6 +145,24 @@ CASES = [
     ),
 ]
 
+# An unusable token is refused when the secret is created
+for what, answer in [
+    ("an empty token", {"access_token": ""}),
+    ("an expired token", {"expires_in": "0", "expires_on": "1000000000"}),
+]:
+    CASES.append(
+        dict(
+            name=f"EXPORT_TOKEN refuses {what}",
+            sql="CREATE SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', "
+            "EXPORT_TOKEN true, SCOPE 'az://unused/');",
+            expected=f"Invalid Configuration Error: The Azure credential chain returned {what} for scope "
+            "'https://storage.azure.com/.default'",
+            tokens=1,
+            answer=answer,
+            status=1,
+        )
+    )
+
 # Containers that only accept the token of one managed identity (client_id == container name)
 OWNED_CONTAINERS = {"ca", "cb"}
 
@@ -172,6 +191,7 @@ class Imds(http.server.BaseHTTPRequestHandler):
     requests = 0
     throttle = 0
     resources = []
+    answer = {}
     lock = threading.Lock()
 
     def log_message(self, *args):
@@ -197,6 +217,7 @@ class Imds(http.server.BaseHTTPRequestHandler):
                     "expires_on": str(int(time.time()) + 3600),
                     "token_type": "Bearer",
                     "resource": "https://storage.azure.com",
+                    **Imds.answer,
                 }
             ).encode()
             self.send_response(200)
@@ -347,6 +368,7 @@ def main(shell, extension):
     failed = 0
     for case in CASES:
         Imds.requests, Imds.throttle, Imds.resources = 0, case.get("throttle", 0), []
+        Imds.answer = case.get("answer", {})
         sql = SETUP.format(extension=extension, port=blob_port) + case["sql"].replace("{port}", str(blob_port))
         try:
             run = subprocess.run(
@@ -361,10 +383,15 @@ def main(shell, extension):
         except subprocess.TimeoutExpired:
             output, status = f"timed out after {TIMEOUT} s", None
         resources_ok = "resources" not in case or Imds.resources == case["resources"]
-        ok = status == 0 and output == case["expected"] and Imds.requests == case["tokens"] and resources_ok
+        ok = (
+            status == case.get("status", 0)
+            and output == case["expected"]
+            and Imds.requests == case["tokens"]
+            and resources_ok
+        )
         failed += not ok
         print(f"{'✅' if ok else '❌'} {case['name']}: tokens {Imds.requests} (want {case['tokens']})")
-        if status != 0:
+        if status != case.get("status", 0):
             print(f"   shell exit status: {status}")
         if not resources_ok:
             print(f"   resources: {Imds.resources!r}\n   want:      {case['resources']!r}")

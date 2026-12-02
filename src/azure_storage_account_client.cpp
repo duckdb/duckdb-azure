@@ -767,6 +767,14 @@ AzureAccessToken FetchAzureAccessToken(ClientContext &context, const KeyValueSec
 	try {
 		auto access_token = credential->GetToken(request_context, Azure::Core::Context());
 		auto expires_on = static_cast<std::chrono::system_clock::time_point>(access_token.ExpiresOn);
+		if (access_token.Token.empty()) {
+			throw InvalidConfigurationException("The Azure credential chain returned an empty token for scope '%s'",
+			                                    token_scope);
+		}
+		if (expires_on <= std::chrono::system_clock::now()) {
+			throw InvalidConfigurationException("The Azure credential chain returned an expired token for scope '%s'",
+			                                    token_scope);
+		}
 		AzureAccessToken result;
 		result.token = access_token.Token;
 		result.expiration_epoch_ms =
