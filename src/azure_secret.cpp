@@ -8,6 +8,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
 #include <azure/identity/azure_cli_credential.hpp>
@@ -37,6 +38,17 @@ static void CopySecret(const std::string &key, const CreateSecretInput &input, K
 
 static void RedactCommonKeys(KeyValueSecret &result) {
 	result.redact_keys.insert("proxy_password");
+}
+
+//! Whether the secret will live in one of DuckDB's in-memory storages. An extension cannot ask a named storage
+//! whether it persists, so any storage other than these counts as persistent.
+static bool IsInMemorySecret(const CreateSecretInput &input) {
+	if (input.persist_type == SecretPersistType::PERSISTENT) {
+		return false;
+	}
+	return input.storage_type.empty() || input.storage_type == SecretManager::TEMPORARY_STORAGE_NAME ||
+	       input.storage_type == SecretManager::TRANSACTION_STORAGE_NAME ||
+	       input.storage_type == SecretManager::CONNECTION_STORAGE_NAME;
 }
 
 static unique_ptr<BaseSecret> CreateAzureSecretFromConfig(ClientContext &context, CreateSecretInput &input) {
@@ -88,40 +100,48 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromCredentialChain(ClientContext
 	// Redact sensible keys
 	RedactCommonKeys(*result);
 
-	// With refresh 'auto' the secret carries a bearer token for consumers outside this extension (e.g. duckdb-iceberg
-	// authenticating to a REST catalog). Same contract as duckdb-aws: replaying 'refresh_info' as the options of a new
-	// CREATE SECRET re-runs the chain, and 'expiration_epoch_ms' tells the consumer when to do so.
-	auto refresh_entry = input.options.find("refresh");
-	if (refresh_entry != input.options.end()) {
-		auto refresh = StringUtil::Lower(refresh_entry->second.ToString());
-		if (refresh != "auto") {
-			throw InvalidInputException("Unsupported value '%s' for 'refresh', only 'auto' is supported", refresh);
+	// With EXPORT_TOKEN the secret carries a bearer token for consumers outside this extension (e.g. duckdb-iceberg
+	// authenticating to a REST catalog); this extension never reads it and never refreshes the secret. A consumer
+	// gets a new token by replaying 'refresh_info' as the options of a new CREATE SECRET, before
+	// 'expiration_epoch_ms'. The field names are the ones duckdb-aws stores, so consumers can share that replay code.
+	auto export_entry = input.options.find("export_token");
+	bool export_token = export_entry != input.options.end() && !export_entry->second.IsNull() &&
+	                    BooleanValue::Get(export_entry->second);
+	if (!export_token) {
+		if (input.options.find("token_scope") != input.options.end()) {
+			throw InvalidInputException("TOKEN_SCOPE requires EXPORT_TOKEN true");
 		}
-
-		child_list_t<Value> refresh_info;
-		for (const auto &named_param : input.options) {
-			refresh_info.emplace_back(Identifier(StringUtil::Lower(named_param.first)), named_param.second);
-		}
-		result->secret_map["refresh_info"] = Value::STRUCT(std::move(refresh_info));
-
-		std::string token_scope = DEFAULT_TOKEN_SCOPE;
-		auto token_scope_value = result->TryGetValue("token_scope");
-		if (!token_scope_value.IsNull()) {
-			token_scope = token_scope_value.ToString();
-		}
-		// The chain reads local credentials and makes network requests outside of DuckDB's file systems
-		if (!Settings::Get<EnableExternalAccessSetting>(context)) {
-			throw PermissionException(
-			    "Azure credential_chain secrets with REFRESH 'auto' cannot be created when external "
-			    "access is disabled (enable_external_access)");
-		}
-		auto access_token = FetchAzureAccessToken(context, *result, token_scope);
-		result->secret_map["token"] = Value(access_token.token);
-		result->secret_map["expiration_epoch_ms"] = Value::BIGINT(access_token.expiration_epoch_ms);
-		result->redact_keys.insert("token");
-		// May contain proxy_password
-		result->redact_keys.insert("refresh_info");
+		return std::move(result);
 	}
+
+	// A persisted token is stale after a restart, yet grants access until it expires
+	if (!IsInMemorySecret(input)) {
+		throw InvalidInputException("EXPORT_TOKEN is not supported for persistent secrets: the bearer token would be "
+		                            "written to disk");
+	}
+	// The chain reads local credentials and makes network requests outside of DuckDB's file systems
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException("Azure credential_chain secrets with EXPORT_TOKEN cannot be created when external "
+		                          "access is disabled (enable_external_access)");
+	}
+
+	child_list_t<Value> refresh_info;
+	for (const auto &named_param : input.options) {
+		refresh_info.emplace_back(Identifier(StringUtil::Lower(named_param.first)), named_param.second);
+	}
+	result->secret_map["refresh_info"] = Value::STRUCT(std::move(refresh_info));
+
+	std::string token_scope = DEFAULT_TOKEN_SCOPE;
+	auto token_scope_value = result->TryGetValue("token_scope");
+	if (!token_scope_value.IsNull()) {
+		token_scope = token_scope_value.ToString();
+	}
+	auto access_token = FetchAzureAccessToken(context, *result, token_scope);
+	result->secret_map["token"] = Value(access_token.token);
+	result->secret_map["expiration_epoch_ms"] = Value::BIGINT(access_token.expiration_epoch_ms);
+	result->redact_keys.insert("token");
+	// May contain proxy_password
+	result->redact_keys.insert("refresh_info");
 
 	return std::move(result);
 }
@@ -239,7 +259,7 @@ void CreateAzureSecretFunctions::Register(ExtensionLoader &loader) {
 	// Register the credential_chain secret provider
 	CreateSecretFunction cred_chain_function = {type, "credential_chain", CreateAzureSecretFromCredentialChain};
 	cred_chain_function.named_parameters["chain"] = LogicalType::VARCHAR;
-	cred_chain_function.named_parameters["refresh"] = LogicalType::VARCHAR;
+	cred_chain_function.named_parameters["export_token"] = LogicalType::BOOLEAN;
 	cred_chain_function.named_parameters["token_scope"] = LogicalType::VARCHAR;
 	RegisterCommonSecretParameters(cred_chain_function);
 	loader.RegisterFunction(cred_chain_function);

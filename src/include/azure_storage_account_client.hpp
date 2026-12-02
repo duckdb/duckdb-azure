@@ -28,7 +28,7 @@ const SecretMatch LookupSecret(optional_ptr<FileOpener> opener, const std::strin
 
 struct AzureAccessToken {
 	std::string token;
-	int64_t expiration_epoch_ms;
+	int64_t expiration_epoch_ms = 0;
 };
 
 //! Mint a bearer token for `token_scope` from the credential chain configured in a credential_chain secret
