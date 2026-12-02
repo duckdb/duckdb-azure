@@ -99,6 +99,30 @@ IDs may be specified.
 
 See also [Azure Identity Managed Identity Support](https://github.com/Azure/azure-sdk-for-cpp/tree/main/sdk/identity/azure-identity#managed-identity-support)
 
+### Bearer token for other extensions
+
+With `EXPORT_TOKEN true`, a `CREDENTIAL_CHAIN` secret runs its chain when it is created and stores a bearer token
+for other extensions, e.g. duckdb-iceberg's `AUTHORIZATION_TYPE 'azure'` for Azure-hosted REST catalogs. This
+extension does not use the stored token and does not refresh it: storage reads keep getting their own tokens from
+the chain.
+
+The secret holds `token` (redacted), `expiration_epoch_ms` (Unix epoch milliseconds) and `refresh_info` (the
+`CREATE SECRET` options, redacted). A consumer gets a new token by re-creating the secret from `refresh_info` before
+`expiration_epoch_ms`; the field names are the ones duckdb-aws uses. `TOKEN_SCOPE` sets the token audience (default
+`https://storage.azure.com/.default`) and requires `EXPORT_TOKEN true`.
+
+Because the token is fetched up front, `CREATE SECRET` fails if the chain cannot produce one, or if
+`enable_external_access` is off. Persistent secrets are refused: the token would be written to disk.
+
+```sql
+CREATE SECRET azure_token (
+    TYPE AZURE,
+    PROVIDER CREDENTIAL_CHAIN,
+    CHAIN 'cli',
+    EXPORT_TOKEN true
+);
+```
+
 ## Writing
 
 Writing to Azure Storage stages blocks during upload; staged blocks are not

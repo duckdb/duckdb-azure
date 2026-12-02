@@ -33,6 +33,8 @@ CREATE SECRET mi (TYPE azure, PROVIDER managed_identity, ACCOUNT_NAME 'acct', EN
 #   expected -- the output duckdb must print (csv mode, no header)
 #   tokens   -- number of token requests IMDS may see
 #   throttle -- IMDS answers this many requests with 429 before it serves a token
+#   resources -- if given, the resource of each token request, in order
+#   answer   -- fields that IMDS sets in its token answer
 CASES = [
     dict(
         name="one query over three files fetches one token",
@@ -93,7 +95,73 @@ CASES = [
         expected="1\n2\n3\n1",
         tokens=3,
     ),
+    dict(
+        name="EXPORT_TOKEN fetches one token when the secret is created and stores it redacted, expiry in ms",
+        sql=".output /dev/null\n"
+        + "CREATE SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', EXPORT_TOKEN true, "
+        + "SCOPE 'az://unused/');\n.output\n"
+        + "SELECT regexp_matches(secret_string, '(^|;)token=redacted(;|$)'), "
+        + "regexp_matches(secret_string, '(^|;)refresh_info=redacted(;|$)'), "
+        + "NOT contains(secret_string, 'fake-token'), "
+        # the fake IMDS answers expires_on = now + 3600 s
+        + "abs(regexp_extract(secret_string, 'expiration_epoch_ms=(\\d+)', 1)::BIGINT "
+        + "- (epoch(now())::BIGINT + 3600) * 1000) < 60000 "
+        + "FROM duckdb_secrets() WHERE name = 'ex';",
+        expected="true,true,true,true",
+        tokens=1,
+        resources=["https://storage.azure.com"],
+    ),
+    dict(
+        name="TOKEN_SCOPE is the audience of the exported token",
+        sql=".output /dev/null\n"
+        + "CREATE SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', EXPORT_TOKEN true, "
+        + "TOKEN_SCOPE 'https://example.invalid/.default', SCOPE 'az://unused/');\n.output\n"
+        + "SELECT count(*) FROM duckdb_secrets() WHERE name = 'ex';",
+        expected="1",
+        tokens=1,
+        resources=["https://example.invalid"],
+    ),
+    dict(
+        name="re-creating an EXPORT_TOKEN secret from its options fetches a new token",
+        sql=".output /dev/null\n"
+        + "".join(
+            f"CREATE {replace}SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', "
+            "EXPORT_TOKEN true, SCOPE 'az://unused/');\n"
+            for replace in ("", "OR REPLACE ")
+        )
+        + ".output\nSELECT regexp_matches(secret_string, '(^|;)token=redacted(;|$)') "
+        + "FROM duckdb_secrets() WHERE name = 'ex';",
+        expected="true",
+        tokens=2,
+    ),
+    dict(
+        name="storage reads through an EXPORT_TOKEN secret fetch their own token",
+        sql=".output /dev/null\n"
+        + "CREATE SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', EXPORT_TOKEN true, "
+        + "SCOPE 'az://c/', ACCOUNT_NAME 'acct', ENDPOINT 'localhost:{port}');\n"
+        + ".output\nSELECT sum(x) FROM read_csv('az://c/*.csv');",
+        expected="6",
+        tokens=2,
+    ),
 ]
+
+# An unusable token is refused when the secret is created
+for what, answer in [
+    ("an empty token", {"access_token": ""}),
+    ("an expired token", {"expires_in": "0", "expires_on": "1000000000"}),
+]:
+    CASES.append(
+        dict(
+            name=f"EXPORT_TOKEN refuses {what}",
+            sql="CREATE SECRET ex (TYPE azure, PROVIDER credential_chain, CHAIN 'managed_identity', "
+            "EXPORT_TOKEN true, SCOPE 'az://unused/');",
+            expected=f"Invalid Configuration Error: The Azure credential chain returned {what} for scope "
+            "'https://storage.azure.com/.default'",
+            tokens=1,
+            answer=answer,
+            status=1,
+        )
+    )
 
 # Containers that only accept the token of one managed identity (client_id == container name)
 OWNED_CONTAINERS = {"ca", "cb"}
@@ -122,6 +190,8 @@ LAST_MODIFIED = email.utils.formatdate(usegmt=True)
 class Imds(http.server.BaseHTTPRequestHandler):
     requests = 0
     throttle = 0
+    resources = []
+    answer = {}
     lock = threading.Lock()
 
     def log_message(self, *args):
@@ -131,7 +201,10 @@ class Imds(http.server.BaseHTTPRequestHandler):
         with Imds.lock:
             Imds.requests += 1
             throttled = Imds.requests <= Imds.throttle
-        client_id = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("client_id", [""])[0]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        client_id = query.get("client_id", [""])[0]
+        with Imds.lock:
+            Imds.resources.append(query.get("resource", [""])[0])
         if throttled:
             body = b'{"error":"throttled","error_description":"Temporarily throttled, too many requests"}'
             self.send_response(429)
@@ -144,6 +217,7 @@ class Imds(http.server.BaseHTTPRequestHandler):
                     "expires_on": str(int(time.time()) + 3600),
                     "token_type": "Bearer",
                     "resource": "https://storage.azure.com",
+                    **Imds.answer,
                 }
             ).encode()
             self.send_response(200)
@@ -293,11 +367,13 @@ def main(shell, extension):
 
     failed = 0
     for case in CASES:
-        Imds.requests, Imds.throttle = 0, case.get("throttle", 0)
+        Imds.requests, Imds.throttle, Imds.resources = 0, case.get("throttle", 0), []
+        Imds.answer = case.get("answer", {})
         sql = SETUP.format(extension=extension, port=blob_port) + case["sql"].replace("{port}", str(blob_port))
         try:
             run = subprocess.run(
-                [shell, "-unsigned", "-csv", "-noheader"],
+                # -no-agent: a failed run through a pipe would otherwise end with a hint on stderr
+                [shell, "-unsigned", "-no-agent", "-csv", "-noheader"],
                 input=sql,
                 env=env,
                 capture_output=True,
@@ -307,11 +383,19 @@ def main(shell, extension):
             output, status = (run.stdout + run.stderr).strip(), run.returncode
         except subprocess.TimeoutExpired:
             output, status = f"timed out after {TIMEOUT} s", None
-        ok = status == 0 and output == case["expected"] and Imds.requests == case["tokens"]
+        resources_ok = "resources" not in case or Imds.resources == case["resources"]
+        ok = (
+            status == case.get("status", 0)
+            and output == case["expected"]
+            and Imds.requests == case["tokens"]
+            and resources_ok
+        )
         failed += not ok
         print(f"{'✅' if ok else '❌'} {case['name']}: tokens {Imds.requests} (want {case['tokens']})")
-        if status != 0:
+        if status != case.get("status", 0):
             print(f"   shell exit status: {status}")
+        if not resources_ok:
+            print(f"   resources: {Imds.resources!r}\n   want:      {case['resources']!r}")
         if output != case["expected"]:
             print(f"   output: {output!r}\n   want:   {case['expected']!r}")
     return 1 if failed else 0
