@@ -7,6 +7,11 @@ set(EXTENSION_NAME ${TARGET_NAME}_extension)
 project(${TARGET_NAME})
 include_directories(src/include)
 
+if(EMSCRIPTEN)
+  set(DUCKDB_EXTENSION_AZURE_LINKED_LIBS
+      "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
