@@ -32,10 +32,17 @@
 #include <azure/storage/files/datalake/datalake_options.hpp>
 #include <azure/storage/files/datalake/datalake_service_client.hpp>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <type_traits>
+#include <vector>
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 
 namespace duckdb {
 const static std::string DEFAULT_BLOB_ENDPOINT = "blob.core.windows.net";
@@ -310,6 +317,187 @@ CreateAccessTokenCredential(const KeyValueSecret &secret) {
 	return std::make_shared<AccessTokenCredential>(access_token);
 }
 
+#if defined(__EMSCRIPTEN__)
+// Fields that can be retrieved from the browser response.
+enum class BrowserResponseField : int32_t { BODY = 0, HEADERS = 1, REASON = 2, ERROR_MESSAGE = 3 };
+
+// Performs a synchronous XHR; the response is kept on the JS side until the fields are copied out
+class BrowserResponse {
+public:
+	BrowserResponse(const std::string &url, const std::string &method, const std::string &headers,
+	                const std::vector<uint8_t> &body) {
+		status_code = EM_ASM_INT(
+		    {
+			    const encoder = new TextEncoder();
+			    const response = new Array(4).fill(new Uint8Array(0));
+			    let statusCode = 0;
+
+			    // Perform the XHR request given the URL, method, headers, and body.
+			    try {
+				    const xhr = new XMLHttpRequest();
+				    xhr.open(UTF8ToString($1), UTF8ToString($0), false);
+				    xhr.timeout = 120000;
+				    xhr.responseType = "arraybuffer";
+				    for (const header of UTF8ToString($2).split("\n")) {
+					    const separator = header.indexOf(": ");
+					    if (separator > 0) {
+						    xhr.setRequestHeader(header.substring(0, separator), header.substring(separator + 2));
+					    }
+				    }
+				    const requestBody = $4 > 0 ? HEAPU8.slice($3, $3 + $4) : null;
+				    xhr.send(requestBody);
+				    statusCode = xhr.status;
+				    if (xhr.response) {
+					    response[0] = new Uint8Array(xhr.response);
+				    }
+				    response[1] = encoder.encode(xhr.getAllResponseHeaders() || "");
+				    response[2] = encoder.encode(xhr.statusText || "");
+			    } catch (error) {
+				    response[3] = encoder.encode(error && error.message ? error.message : String(error));
+			    }
+			    Module.azureBrowserResponse = response;
+			    return statusCode;
+		    },
+		    url.c_str(), method.c_str(), headers.c_str(), body.data(), NumericCast<int32_t>(body.size()));
+	}
+
+	~BrowserResponse() {
+		EM_ASM({ delete Module.azureBrowserResponse; });
+	}
+
+	std::vector<uint8_t> GetField(BrowserResponseField field) const {
+		const auto index = static_cast<int32_t>(field);
+		const auto size = EM_ASM_INT({ return Module.azureBrowserResponse[$0].length; }, index);
+		std::vector<uint8_t> data(NumericCast<idx_t>(size));
+		EM_ASM({ HEAPU8.set(Module.azureBrowserResponse[$0], $1); }, index, data.data());
+		return data;
+	}
+
+	string GetTextField(BrowserResponseField field) const {
+		auto data = GetField(field);
+		return string(data.begin(), data.end());
+	}
+
+public:
+	int32_t status_code;
+};
+
+// A class representing a stream for the browser response body.
+class BrowserResponseBodyStream final : public Azure::Core::IO::BodyStream {
+public:
+	explicit BrowserResponseBodyStream(std::vector<uint8_t> body) : body(std::move(body)), offset(0) {
+	}
+
+	int64_t Length() const override {
+		return NumericCast<int64_t>(body.size());
+	}
+
+	void Rewind() override {
+		offset = 0;
+	}
+
+private:
+	size_t OnRead(uint8_t *buffer, size_t count, Azure::Core::Context const &context) override {
+		context.ThrowIfCancelled();
+
+		auto bytes_to_read = MinValue<size_t>(count, body.size() - offset);
+		if (bytes_to_read > 0) {
+			memcpy(buffer, body.data() + offset, bytes_to_read);
+			offset += bytes_to_read;
+		}
+		return bytes_to_read;
+	}
+
+private:
+	std::vector<uint8_t> body;
+	size_t offset;
+};
+
+// Checks if a header is forbidden in the browser environment.
+static bool IsBrowserForbiddenHeader(const string &name) {
+	static const std::unordered_set<std::string> FORBIDDEN_HEADERS = {
+	    "accept-encoding", "connection", "content-length", "cookie", "date", "host", "origin", "referer", "user-agent"};
+
+	const auto normalized = StringUtil::Lower(name);
+	return FORBIDDEN_HEADERS.count(normalized) > 0 || StringUtil::StartsWith(normalized, "sec-");
+}
+
+// A class representing the HTTP transport for the browser environment.
+class BrowserHttpTransport final : public Azure::Core::Http::HttpTransport {
+public:
+	std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request &request,
+	                                                     Azure::Core::Context const &context) override {
+		context.ThrowIfCancelled();
+
+		// Prepare the request headers and body for the browser request
+
+		const auto url = request.GetUrl().GetAbsoluteUrl();
+		const auto method = request.GetMethod().ToString();
+
+		std::string headers;
+		for (const auto &header : request.GetHeaders()) {
+			if (IsBrowserForbiddenHeader(header.first)) {
+				continue;
+			}
+			headers += header.first + ": " + header.second + "\n";
+		}
+
+		std::vector<uint8_t> request_body;
+		auto body_stream = request.GetBodyStream();
+		if (body_stream) {
+			request_body = body_stream->ReadToEnd(context);
+		}
+
+		// Send the request using the browser response mechanism
+
+		BrowserResponse the_response(url, method, headers, request_body);
+
+		const auto status_code = the_response.status_code;
+		auto error_message = the_response.GetTextField(BrowserResponseField::ERROR_MESSAGE);
+		if (!error_message.empty() || status_code == 0) {
+			throw Azure::Core::Http::TransportException(
+			    !error_message.empty()
+			        ? error_message
+			        : "Azure browser transport failed without an HTTP response; check Azure CORS settings");
+		}
+
+		auto response_body = the_response.GetField(BrowserResponseField::BODY);
+
+		auto response = std::make_unique<Azure::Core::Http::RawResponse>(
+		    1, 1, static_cast<Azure::Core::Http::HttpStatusCode>(status_code),
+		    the_response.GetTextField(BrowserResponseField::REASON));
+
+		// Parse and set the response headers from the browser response
+
+		std::istringstream h_stream(the_response.GetTextField(BrowserResponseField::HEADERS));
+		std::string h_line;
+		while (std::getline(h_stream, h_line)) {
+			if (!h_line.empty() && h_line.back() == '\r') {
+				h_line.pop_back();
+			}
+			auto separator_pos = h_line.find(':');
+			if (separator_pos == std::string::npos) {
+				continue;
+			}
+			auto h_key = h_line.substr(0, separator_pos);
+			auto h_val = h_line.substr(separator_pos + 1);
+			StringUtil::Trim(h_key);
+			StringUtil::Trim(h_val);
+			if (!h_key.empty()) {
+				response->SetHeader(h_key, h_val);
+			}
+		}
+
+		// Set the body stream for the response
+
+		response->SetBodyStream(std::make_unique<BrowserResponseBodyStream>(std::move(response_body)));
+		context.ThrowIfCancelled();
+
+		return response;
+	}
+};
+#endif
+
 static std::shared_ptr<Azure::Core::Http::HttpTransport>
 CreateCurlTransport(const std::string &proxy, const std::string &proxy_username, const std::string &proxy_password) {
 	Azure::Core::Http::CurlTransportOptions curl_transport_options;
@@ -365,7 +553,12 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
                                                                          const std::string &proxy_password) {
 	Azure::Core::Http::Policies::TransportOptions transport_options;
 	if (transport_option_type == "default") {
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if defined(__EMSCRIPTEN__)
+		if (!proxy.empty() || !proxy_username.empty() || !proxy_password.empty()) {
+			throw InvalidInputException("Azure HTTP proxy settings are not supported by the browser transport");
+		}
+		transport_options.Transport = std::make_shared<BrowserHttpTransport>();
+#elif !defined(_WIN32) && !defined(__APPLE__)
 		// The bundled curl can have a build-time CA path absent on the host; search common runtime locations.
 		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
 #else
@@ -382,7 +575,11 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
 		}
 #endif
 	} else if (transport_option_type == "curl") {
+#if defined(__EMSCRIPTEN__)
+		throw InvalidInputException("The Azure curl transport is not available in WebAssembly; use the default");
+#else
 		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
+#endif
 	} else {
 		throw InvalidInputException("transport_option_type cannot take value '%s'", transport_option_type);
 	}
