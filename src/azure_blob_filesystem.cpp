@@ -9,7 +9,6 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
-#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -20,6 +19,7 @@
 #include <azure/storage/blobs.hpp>
 #include <azure/storage/blobs/blob_options.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 
 namespace duckdb {
@@ -35,31 +35,6 @@ const string AzureBlobStorageFileSystem::SHORT_SCHEME = "az";
 
 const string AzureBlobStorageFileSystem::PATH_PREFIX = "azure://";
 const string AzureBlobStorageFileSystem::SHORT_PATH_PREFIX = "az://";
-
-// taken from s3fs.cpp TODO: deduplicate!
-static bool Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
-                  vector<string>::const_iterator pattern, vector<string>::const_iterator pattern_end) {
-	while (key != key_end && pattern != pattern_end) {
-		if (*pattern == "**") {
-			if (std::next(pattern) == pattern_end) {
-				return true;
-			}
-			while (key != key_end) {
-				if (Match(key, key_end, std::next(pattern), pattern_end)) {
-					return true;
-				}
-				key++;
-			}
-			return false;
-		}
-		if (!Glob(key->data(), key->length(), pattern->data(), pattern->length())) {
-			return false;
-		}
-		key++;
-		pattern++;
-	}
-	return key == key_end && pattern == pattern_end;
-}
 
 //////// AzureBlobContextState ////////
 AzureBlobContextState::AzureBlobContextState(Azure::Storage::Blobs::BlobServiceClient client,
@@ -214,7 +189,8 @@ vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(const string &path, FileOp
 		// Ensure that the retrieved element match the expected pattern
 		for (const auto &key : res.Blobs) {
 			vector<string> key_splits = StringUtil::Split(key.Name, "/");
-			bool is_match = Match(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end());
+			bool is_match =
+			    MatchGlob(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end());
 
 			if (is_match) {
 				auto result_full_url = path_result_prefix + '/' + key.Name;
@@ -254,7 +230,7 @@ bool AzureBlobStorageFileSystem::ListFilesExtended(const string &path_in,
 		throw InvalidInputException("ListFiles does not support globs");
 	}
 	// Normalize: to end with '/' so it's a clear dir prefix
-	auto path = (!path_in.empty() && path_in.back() == '/') ? path_in : (path_in + '/');
+	auto path = AsDirectoryPath(path_in);
 	auto url = ParseUrl(path);
 	auto storage_context = GetOrCreateStorageContext(opener, path, url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
@@ -308,15 +284,15 @@ bool AzureBlobStorageFileSystem::ListFilesExtended(const string &path_in,
 	return rv;
 }
 
-void AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
+bool AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	auto &afh = handle.Cast<AzureBlobStorageFileHandle>();
 
 	if (afh.IsRemoteLoaded()) {
-		return;
+		return true;
 	}
 
 	// handling a couple situations here:
-	// - does exist, but want exclusive create
+	// - exclusive create: create only if missing, atomically; if it exists, nullptr (NULL_IF_EXISTS) or throw
 	// - does exist, just get the data
 	// - does exist, truncate (same API as create)
 	// - doesn't exist, must be created (file; dir create doesn't happen here)
@@ -334,13 +310,45 @@ void AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	};
 	auto truncate_file = create_file;
 
+	if (WantsExclusiveCreate(afh.flags)) {
+		AzureMetadataCacheInvalidationGuard invalidation(afh.metadata_cache);
+		// As O_CREAT | O_EXCL: one conditional create, so of two concurrent creators only one gets a handle
+		Azure::Storage::Blobs::CommitBlockListOptions create_opts;
+		create_opts.AccessConditions.IfNoneMatch = Azure::ETag::Any();
+		const auto token = NewExclusiveCreateToken();
+		create_opts.Metadata[EXCLUSIVE_CREATE_TOKEN_KEY] = token;
+		try {
+			auto res_create = afh.blob_client.CommitBlockList({}, create_opts);
+			set_props(false, 0, ToTimestamp(res_create.Value.LastModified), res_create.Value.ETag.ToString());
+			return true;
+		} catch (const Azure::Storage::StorageException &e) {
+			if (!IsAlreadyExists(e)) {
+				throw;
+			}
+		}
+		// The SDK retries a create whose answer was lost (a dropped connection, a 5xx). If the lost attempt went
+		// through, the retry sees "already exists"; the path then carries our token, and the file is ours.
+		auto res_props = afh.blob_client.GetProperties();
+		if (HasExclusiveCreateToken(res_props.Value.Metadata, token)) {
+			set_props(false, res_props.Value.BlobSize, ToTimestamp(res_props.Value.LastModified),
+			          res_props.Value.ETag.ToString());
+			return true;
+		}
+		if (afh.flags.ReturnNullIfExists()) {
+			return false;
+		}
+		// errno=EEXIST, as LocalFileSystem reports it, so callers can tell "exists" without matching the text
+		throw IOException({{"errno", std::to_string(EEXIST)}},
+		                  "AzureBlobStorageFileSystem will not open file: '%s', ExclusiveCreate specified while file "
+		                  "already exists.",
+		                  afh.path);
+	}
+
 	try {
 		auto res_props = afh.blob_client.GetProperties();
-		if (afh.flags.ExclusiveCreate()) {
-			throw IOException("AzureBlobStorageFileSystem will not open file: '%s', ExclusiveCreate specified "
-			                  "while file already exists.");
-		} else if (afh.flags.OpenForWriting() && afh.flags.OverwriteExistingFile()) {
-			return truncate_file();
+		if (afh.flags.OpenForWriting() && afh.flags.OverwriteExistingFile()) {
+			truncate_file();
+			return true;
 		}
 		// NOTE: honor convention for S3/Azure "foo/" empty file -> "foo" dir marker
 		auto is_dir = StringUtil::EndsWith(afh.GetPath(), "/");
@@ -353,12 +361,14 @@ void AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 			auto ite = res_props.Value.Metadata.find("hdi_isFolder"); // NOTE: Metadata is case-insensitive
 			is_dir |= (ite != res_props.Value.Metadata.end() && ite->second == "true");
 		}
-		return set_props(is_dir, res_props.Value.BlobSize, ToTimestamp(res_props.Value.LastModified),
-		                 res_props.Value.ETag.ToString());
+		set_props(is_dir, res_props.Value.BlobSize, ToTimestamp(res_props.Value.LastModified),
+		          res_props.Value.ETag.ToString());
+		return true;
 	} catch (const Azure::Storage::StorageException &e) {
 		if (int(e.StatusCode) == 404 && afh.flags.OpenForWriting() &&
 		    (afh.flags.OverwriteExistingFile() || afh.flags.CreateFileIfNotExists())) {
-			return create_file();
+			create_file();
+			return true;
 		}
 		throw;
 	}
@@ -374,9 +384,9 @@ bool AzureBlobStorageFileSystem::DirectoryExists(const string &dirname, optional
 		throw InternalException("Cannot do Azure storage directory test without FileOpener");
 	}
 	// auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	auto dir_slashed = dirname[dirname.length() - 1] == '/' ? dirname : (dirname + '/');
+	auto dir_slashed = AsDirectoryPath(dirname);
 	auto dir_url = ParseUrl(dir_slashed);
-	auto storage_context = GetOrCreateStorageContext(opener, dirname, dir_url);
+	auto storage_context = GetOrCreateStorageContext(opener, dir_slashed, dir_url);
 	auto container_client = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(dir_url.container);
 
 	Azure::Storage::Blobs::ListBlobsOptions options;

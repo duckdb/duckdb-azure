@@ -21,6 +21,7 @@
 #include <azure/storage/files/datalake/datalake_file_system_client.hpp>
 #include <azure/storage/files/datalake/datalake_options.hpp>
 #include <azure/storage/files/datalake/datalake_responses.hpp>
+#include <cerrno>
 #include <cstddef>
 #include <filesystem>
 
@@ -35,53 +36,55 @@ inline static bool IsDfsScheme(const string &fpath) {
 	       fpath.rfind(AzureDfsStorageFileSystem::UNSECURE_PATH_PREFIX, 0) == 0;
 }
 
-static void Walk(const Azure::Storage::Files::DataLake::DataLakeFileSystemClient &fs, const std::string &path,
-                 const string &path_pattern, std::size_t end_match, std::vector<OpenFileInfo> *out_result) {
+static void Walk(const Azure::Storage::Files::DataLake::DataLakeFileSystemClient &fs, const string &path,
+                 const vector<string> &pattern_splits, idx_t pattern_index, vector<OpenFileInfo> &out_result) {
+	D_ASSERT(pattern_index < pattern_splits.size());
 	auto directory_client = fs.GetDirectoryClient(path);
-
-	bool recursive = false;
-	const auto double_star = path_pattern.rfind("**", end_match);
-	if (double_star != std::string::npos) {
-		if (path_pattern.length() > end_match) {
-			throw NotImplementedException("abfss do not manage recursive lookup patterns, %s is therefor illegal, only "
-			                              "pattern ending by ** are allowed.",
-			                              path_pattern);
-		}
-		// pattern end with a **, perform recursive listing from this point
-		recursive = true;
-	}
+	const auto &pattern = pattern_splits[pattern_index];
+	const bool recursive = pattern == "**";
 
 	Azure::Storage::Files::DataLake::ListPathsOptions options;
 	while (true) {
-		auto res = directory_client.ListPaths(recursive, options);
+		Azure::Storage::Files::DataLake::ListPathsPagedResponse res;
+		try {
+			res = directory_client.ListPaths(recursive, options);
+		} catch (const Azure::Storage::StorageException &e) {
+			if (e.ErrorCode == "PathNotFound") {
+				return;
+			}
+			throw;
+		}
 
 		for (const auto &elt : res.Paths) {
 			if (elt.IsDirectory) {
-				if (!recursive) { // Only perform recursive call if we are not already processing recursive result
-					if (Glob(elt.Name.data(), elt.Name.length(), path_pattern.data(), end_match)) {
-						if (end_match >= path_pattern.length()) {
-							// Skip, no way there will be matches anymore
-							continue;
-						}
-						Walk(fs, elt.Name, path_pattern,
-						     std::min(path_pattern.length(), path_pattern.find('/', end_match + 1)), out_result);
+				if (!recursive && pattern_index + 1 < pattern_splits.size()) {
+					const auto separator = elt.Name.rfind('/');
+					const auto name_start = separator == string::npos ? 0 : separator + 1;
+					if (Glob(elt.Name.data() + name_start, elt.Name.length() - name_start, pattern.data(),
+					         pattern.length())) {
+						Walk(fs, elt.Name, pattern_splits, pattern_index + 1, out_result);
 					}
 				}
 			} else {
-				// File
-				if (Glob(elt.Name.data(), elt.Name.length(), path_pattern.data(), path_pattern.length())) {
+				const auto key_splits = StringUtil::Split(elt.Name, "/");
+				if (AzureStorageFileSystem::MatchGlob(key_splits.begin(), key_splits.end(), pattern_splits.begin(),
+				                                      pattern_splits.end())) {
 					OpenFileInfo info(elt.Name);
 					info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
 					auto &options = info.extended_info->options;
 					options.emplace("type", Value("file"));
-					options.emplace("file_size", Value::BIGINT(elt.FileSize));
+					// The SDK reports 0 when the listing omits contentLength, so a 0 is not known to be the real size;
+					// omit file_size so opening the file uses cached or remote properties instead.
+					if (elt.FileSize > 0) {
+						options.emplace("file_size", Value::BIGINT(elt.FileSize));
+					}
 					options.emplace("last_modified",
 					                Value::TIMESTAMP(AzureStorageFileSystem::ToTimestamp(elt.LastModified)));
 					auto etag = AzureStorageFileSystem::StripETagQuotes(elt.ETag);
 					if (!etag.empty()) {
 						options.emplace("etag", Value(std::move(etag)));
 					}
-					out_result->push_back(info);
+					out_result.push_back(info);
 				}
 			}
 		}
@@ -159,6 +162,12 @@ AzureDfsStorageFileSystem::AzureDfsStorageFileSystem(shared_ptr<AzureMetadataCac
 
 unique_ptr<AzureFileHandle> AzureDfsStorageFileSystem::CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
                                                                     optional_ptr<FileOpener> opener) {
+	return CreateHandle(info, flags, opener, info.path);
+}
+
+unique_ptr<AzureFileHandle> AzureDfsStorageFileSystem::CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
+                                                                    optional_ptr<FileOpener> opener,
+                                                                    const string &secret_path) {
 	if (!opener) {
 		throw InternalException("Unsupported(INTERNAL): cannot create an Azure file Handle without FileOpener");
 	}
@@ -173,7 +182,7 @@ unique_ptr<AzureFileHandle> AzureDfsStorageFileSystem::CreateHandle(const OpenFi
 	}
 
 	auto parsed_url = ParseUrl(info.path);
-	auto storage_context = GetOrCreateStorageContext(opener, info.path, parsed_url);
+	auto storage_context = GetOrCreateStorageContext(opener, secret_path, parsed_url);
 	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(parsed_url.container);
 
 	// A trailing '/' is only a directory hint, not part of the resource name. Some DFS endpoints (e.g. OneLake)
@@ -184,7 +193,7 @@ unique_ptr<AzureFileHandle> AzureDfsStorageFileSystem::CreateHandle(const OpenFi
 	}
 
 	auto file_client = file_system_client.GetFileClient(file_path);
-	auto metadata_cache = GetMetadataCache(opener, info.path, parsed_url, file_client.GetUrl());
+	auto metadata_cache = GetMetadataCache(opener, secret_path, parsed_url, file_client.GetUrl());
 	if (flags.OpenForWriting() || flags.OpenForAppending()) {
 		metadata_cache.Invalidate();
 	}
@@ -201,8 +210,16 @@ bool AzureDfsStorageFileSystem::CanHandleFile(const string &fpath) {
 }
 
 bool AzureDfsStorageFileSystem::DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) {
-	auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
-	return handle && handle->Cast<AzureDfsStorageFileHandle>().GetType() == FileType::FILE_TYPE_DIR;
+	// Not OpenFile: a trailing '/' on the handle's path would make LoadRemoteFileInfo report a file as a directory,
+	// so only the secret lookup uses '<dir>/'
+	auto handle =
+	    CreateHandle(OpenFileInfo(dirname), FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener, AsDirectoryPath(dirname));
+	if (!handle) {
+		return false;
+	}
+	handle->TryAddLogger(*opener);
+	DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
+	return handle->GetType() == FileType::FILE_TYPE_DIR;
 }
 
 void AzureDfsStorageFileSystem::CreateDirectory(const string &dirname, optional_ptr<FileOpener> opener) {
@@ -210,10 +227,11 @@ void AzureDfsStorageFileSystem::CreateDirectory(const string &dirname, optional_
 		throw InternalException("Unsupported(INTERNAL): cannot create an Azure directory without FileOpener");
 	}
 	auto dir_url = ParseUrl(dirname);
-	auto storage_context = GetOrCreateStorageContext(opener, dirname, dir_url);
+	auto secret_path = AsDirectoryPath(dirname);
+	auto storage_context = GetOrCreateStorageContext(opener, secret_path, dir_url);
 	auto file_system_client = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(dir_url.container);
 	auto dir_client = file_system_client.GetDirectoryClient(dir_url.path);
-	auto metadata_cache = GetMetadataCache(opener, dirname, dir_url, dir_client.GetUrl());
+	auto metadata_cache = GetMetadataCache(opener, secret_path, dir_url, dir_client.GetUrl());
 	AzureMetadataCacheInvalidationGuard invalidation(metadata_cache);
 	dir_client.Create();
 }
@@ -269,25 +287,26 @@ vector<OpenFileInfo> AzureDfsStorageFileSystem::Glob(const string &path, FileOpe
 	auto dfs_storage_service = ConnectToDfsStorageAccount(opener, path, azure_url);
 	auto dfs_filesystem_client = dfs_storage_service.GetFileSystemClient(azure_url.container);
 
-	auto index_root_dir = azure_url.path.rfind('/', first_wildcard_pos);
-	if (index_root_dir == string::npos) {
-		index_root_dir = 0;
+	const auto pattern_splits = StringUtil::Split(azure_url.path, "/");
+	idx_t pattern_index = 0;
+	string shared_path;
+	for (const auto &part : pattern_splits) {
+		if (part.find_first_of("*[\\") != string::npos) {
+			break;
+		}
+		if (!shared_path.empty()) {
+			shared_path += '/';
+		}
+		shared_path += part;
+		pattern_index++;
 	}
-	auto shared_path = azure_url.path.substr(0, index_root_dir);
-
-	std::vector<OpenFileInfo> result;
-	Walk(dfs_filesystem_client, shared_path,
-	     // pattern to match
-	     azure_url.path, std::min(azure_url.path.length(), azure_url.path.find('/', index_root_dir + 1)),
-	     // output result
-	     &result);
+	vector<OpenFileInfo> result;
+	Walk(dfs_filesystem_client, shared_path, pattern_splits, pattern_index, result);
 
 	if (!result.empty()) {
-		const auto path_result_prefix =
-		    (azure_url.is_fully_qualified ? (azure_url.prefix + azure_url.storage_account_name + '.' +
-		                                     azure_url.endpoint + '/' + azure_url.container)
-		                                  : (azure_url.prefix + azure_url.container)) +
-		    '/';
+		// the results keep the form of the pattern, <container>@<account>.<endpoint>/ or
+		// <account>.<endpoint>/<container>/, so a caller can compare them with paths built from the same prefix
+		const auto path_result_prefix = path.substr(0, path.length() - azure_url.path.length());
 		for (auto &elt : result) {
 			elt.path = path_result_prefix + elt.path;
 		}
@@ -302,9 +321,8 @@ bool AzureDfsStorageFileSystem::ListFilesExtended(const string &path_in,
 	if (path_in.find('*') != string::npos) {
 		throw InvalidInputException("ListFiles does not support globs");
 	}
-	// Normalize: to end with '/' so it's a clear dir prefix
 	auto url = ParseUrl(path_in);
-	auto storage_context = GetOrCreateStorageContext(opener, path_in, url);
+	auto storage_context = GetOrCreateStorageContext(opener, AsDirectoryPath(path_in), url);
 	auto fs = storage_context->As<AzureDfsContextState>().GetDfsFileSystemClient(url.container);
 	auto dir_client = fs.GetDirectoryClient(url.path);
 
@@ -339,15 +357,15 @@ bool AzureDfsStorageFileSystem::ListFilesExtended(const string &path_in,
 	return rv;
 }
 
-void AzureDfsStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
+bool AzureDfsStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	auto &afh = handle.Cast<AzureDfsStorageFileHandle>();
 
 	if (afh.IsRemoteLoaded()) {
-		return;
+		return true;
 	}
 
 	// handling a couple situations here:
-	// - does exist, but want exclusive create
+	// - exclusive create: create only if missing, atomically; if it exists, nullptr (NULL_IF_EXISTS) or throw
 	// - does exist, just get the data
 	// - does exist, truncate (same API as create)
 	// - doesn't exist, must be created (file; dir create doesn't happen here)
@@ -365,22 +383,56 @@ void AzureDfsStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	};
 	auto truncate_file = create_file;
 
+	if (WantsExclusiveCreate(afh.flags)) {
+		AzureMetadataCacheInvalidationGuard invalidation(afh.metadata_cache);
+		// As O_CREAT | O_EXCL: one conditional create, so of two concurrent creators only one gets a handle
+		Azure::Storage::Files::DataLake::CreateFileOptions create_opts;
+		create_opts.AccessConditions.IfNoneMatch = Azure::ETag::Any();
+		const auto token = NewExclusiveCreateToken();
+		create_opts.Metadata[EXCLUSIVE_CREATE_TOKEN_KEY] = token;
+		try {
+			auto res_create = afh.file_client.Create(create_opts);
+			set_props(false, 0, ToTimestamp(res_create.Value.LastModified), res_create.Value.ETag.ToString());
+			return true;
+		} catch (const Azure::Storage::StorageException &e) {
+			if (!IsAlreadyExists(e)) {
+				throw;
+			}
+		}
+		// The SDK retries a create whose answer was lost (a dropped connection, a 5xx). If the lost attempt went
+		// through, the retry sees "already exists"; the path then carries our token, and the file is ours.
+		auto res_props = afh.file_client.GetProperties();
+		if (HasExclusiveCreateToken(res_props.Value.Metadata, token)) {
+			set_props(false, res_props.Value.FileSize, ToTimestamp(res_props.Value.LastModified),
+			          res_props.Value.ETag.ToString());
+			return true;
+		}
+		if (afh.flags.ReturnNullIfExists()) {
+			return false;
+		}
+		// errno=EEXIST, as LocalFileSystem reports it, so callers can tell "exists" without matching the text
+		throw IOException({{"errno", std::to_string(EEXIST)}},
+		                  "AzureDfsStorageFileSystem will not open file: '%s', ExclusiveCreate specified while file "
+		                  "already exists.",
+		                  afh.path);
+	}
+
 	try {
 		auto res_props = afh.file_client.GetProperties();
-		if (afh.flags.ExclusiveCreate()) {
-			throw IOException("AzureDfsStorageFileSystem will not open file: '%s', ExclusiveCreate specified "
-			                  "while file already exists.");
-		} else if (afh.flags.OpenForWriting() && afh.flags.OverwriteExistingFile()) {
-			return truncate_file();
+		if (afh.flags.OpenForWriting() && afh.flags.OverwriteExistingFile()) {
+			truncate_file();
+			return true;
 		}
 		// NOTE: honor convention for S3/Azure "foo/" empty file -> "foo" dir marker
 		auto is_dir = StringUtil::EndsWith(afh.GetPath(), "/") || res_props.Value.IsDirectory;
-		return set_props(is_dir, res_props.Value.FileSize, ToTimestamp(res_props.Value.LastModified),
-		                 res_props.Value.ETag.ToString());
+		set_props(is_dir, res_props.Value.FileSize, ToTimestamp(res_props.Value.LastModified),
+		          res_props.Value.ETag.ToString());
+		return true;
 	} catch (const Azure::Storage::StorageException &e) {
 		if (int(e.StatusCode) == 404 && afh.flags.OpenForWriting() &&
 		    (afh.flags.OverwriteExistingFile() || afh.flags.CreateFileIfNotExists())) {
-			return create_file();
+			create_file();
+			return true;
 		}
 		throw;
 	}

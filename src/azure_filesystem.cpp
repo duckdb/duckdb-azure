@@ -4,7 +4,9 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/hash.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -27,8 +29,19 @@ void AzureContextState::QueryEnd() {
 	is_valid = false;
 }
 
-static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &path, const AzureParsedUrl &parsed,
-                                bool require_account = false);
+void AzureContextState::QueryEnd(ClientContext &context) {
+	QueryEnd();
+	if (cache_key.empty()) {
+		return;
+	}
+	// Remove only this entry, not a newer one under the same key
+	auto &registered_state = *context.registered_state;
+	if (registered_state.Get<AzureContextState>(cache_key).get() == this) {
+		registered_state.Remove(cache_key);
+	}
+}
+
+static string GetContextKeyPath(SecretMatch &secret_match, const AzureParsedUrl &parsed, bool require_account = false);
 
 AzureFileHandle::AzureFileHandle(AzureStorageFileSystem &fs, const OpenFileInfo &info, FileOpenFlags flags,
                                  FileType file_type, const AzureOptions &options,
@@ -73,6 +86,31 @@ void AzureFileHandle::SetFileInfo(FileType file_type_p, idx_t length_p, timestam
 	last_modified = last_modified_p;
 	etag = etag_p;
 	file_offset = 0;
+}
+
+bool AzureStorageFileSystem::WantsExclusiveCreate(const FileOpenFlags &flags) {
+	return flags.ExclusiveCreate() && flags.OpenForWriting() &&
+	       (flags.CreateFileIfNotExists() || flags.OverwriteExistingFile());
+}
+
+bool AzureStorageFileSystem::IsAlreadyExists(const Azure::Storage::StorageException &e) {
+	// Azure answers a create with If-None-Match: * on an existing path with 409 BlobAlreadyExists (Blob) or
+	// 409 PathAlreadyExists (DFS). The request carries no other precondition, so a 412 (ConditionNotMet, or
+	// LeaseIdMissing on a leased blob) also means that the path exists.
+	const auto status = int(e.StatusCode);
+	return status == 412 ||
+	       (status == 409 && (e.ErrorCode == "BlobAlreadyExists" || e.ErrorCode == "PathAlreadyExists"));
+}
+
+const string AzureStorageFileSystem::EXCLUSIVE_CREATE_TOKEN_KEY = "duckdb_exclusive_create";
+
+string AzureStorageFileSystem::NewExclusiveCreateToken() {
+	return UUID::ToString(UUID::GenerateRandomUUID());
+}
+
+bool AzureStorageFileSystem::HasExclusiveCreateToken(const Azure::Storage::Metadata &metadata, const string &token) {
+	auto it = metadata.find(EXCLUSIVE_CREATE_TOKEN_KEY); // NOTE: Metadata is case-insensitive
+	return it != metadata.end() && it->second == token;
 }
 
 bool AzureFileHandle::PostConstruct() {
@@ -182,9 +220,13 @@ AzureMetadataCacheHandle AzureStorageFileSystem::GetMetadataCache(optional_ptr<F
 		return {};
 	}
 	shared_ptr<AzureMetadataCache> cache;
-	if (ParseAzureMetadataCacheEnabled(opener) && !GetContextKeyPath(opener, path, parsed_url, true).empty()) {
-		cache = global_metadata_cache;
-	} else if (client_context) {
+	if (ParseAzureMetadataCacheEnabled(opener)) {
+		auto secret_match = parsed_url.is_fully_qualified ? SecretMatch() : LookupSecret(opener, path);
+		if (!GetContextKeyPath(secret_match, parsed_url, true).empty()) {
+			cache = global_metadata_cache;
+		}
+	}
+	if (!cache && client_context) {
 		cache = client_context->registered_state->GetOrCreate<AzureMetadataCache>("azure_metadata_cache", true);
 	}
 	return {std::move(cache), global_metadata_cache, GetMetadataCacheKey(resolved_url)};
@@ -193,21 +235,23 @@ AzureMetadataCacheHandle AzureStorageFileSystem::GetMetadataCache(optional_ptr<F
 bool AzureStorageFileSystem::LoadFileInfo(AzureFileHandle &handle) {
 	try {
 		// Caller metadata can predate an invalidation, or describe a synthetic directory. Keep it on this handle.
-		if (!handle.IsRemoteLoaded()) {
-			AzureFileInfo cached_info;
-			if (CanUseMetadataCache(handle) &&
-			    handle.metadata_cache.cache->Find(handle.metadata_cache.key, cached_info)) {
-				handle.SetFileInfo(cached_info.file_type, cached_info.length, cached_info.last_modified,
-				                   cached_info.etag);
-			} else {
-				LoadRemoteFileInfo(handle);
-				if (CanUseMetadataCache(handle)) {
-					handle.metadata_cache.cache->Insert(handle.metadata_cache.key, GetCacheEntry(handle),
-					                                    handle.metadata_cache_generation);
-				}
-			}
+		if (handle.IsRemoteLoaded()) {
+			return true;
 		}
-		return !handle.flags.ReturnNullIfExists();
+		const bool cacheable = CanUseMetadataCache(handle);
+		AzureFileInfo cached_info;
+		if (cacheable && handle.metadata_cache.cache->Find(handle.metadata_cache.key, cached_info)) {
+			handle.SetFileInfo(cached_info.file_type, cached_info.length, cached_info.last_modified, cached_info.etag);
+			return true;
+		}
+		if (!LoadRemoteFileInfo(handle)) {
+			return false;
+		}
+		if (cacheable) {
+			handle.metadata_cache.cache->Insert(handle.metadata_cache.key, GetCacheEntry(handle),
+			                                    handle.metadata_cache_generation);
+		}
+		return true;
 	} catch (const Azure::Storage::StorageException &e) {
 		if (int(e.StatusCode) == 404 && handle.flags.ReturnNullIfNotExists()) {
 			return false;
@@ -340,10 +384,9 @@ int64_t AzureStorageFileSystem::Read(FileHandle &handle, void *buffer, int64_t n
 	return nr_bytes;
 }
 
-static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &path, const AzureParsedUrl &parsed,
-                                bool require_account) {
-	// context key == proto://{storage_account}{.}{endpoint}
-	// when storage account / endpoint unavailable, try to fetch via secret manager
+static string GetContextKeyPath(SecretMatch &secret_match, const AzureParsedUrl &parsed, bool require_account) {
+	// The account part of the context key: {storage_account}.{endpoint}, or whichever of the two is known.
+	// Taken from the URL when it is fully qualified, else from the secret; "" when neither is known.
 	string account;
 	string endpoint;
 
@@ -352,7 +395,6 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 		endpoint = parsed.endpoint;
 	} else {
 		// no storage account? map it from the secret if possible
-		auto secret_match = LookupSecret(opener, path);
 		if (secret_match.HasMatch()) {
 			const auto &secret = dynamic_cast<const KeyValueSecret &>(secret_match.GetSecret());
 
@@ -382,6 +424,23 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 	return has_account ? account : endpoint;
 }
 
+static string GetContextCredentialKey(SecretMatch &secret_match) {
+	if (!secret_match.HasMatch()) {
+		// Settings-based access (no secret), which may still be authenticated
+		return "no-secret";
+	}
+	auto &secret = secret_match.GetSecret();
+	return secret_match.secret_entry->storage_mode + "." + secret.GetName() + "/" + secret.GetProvider();
+}
+
+static idx_t CountContextStates(RegisteredStateManager &registered_state) {
+	idx_t count = 0;
+	for (auto &state : registered_state.States()) {
+		count += dynamic_cast<AzureContextState *>(state.get()) != nullptr;
+	}
+	return count;
+}
+
 shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(optional_ptr<FileOpener> opener,
                                                                                 const string &path,
                                                                                 const AzureParsedUrl &parsed_url) {
@@ -392,24 +451,35 @@ shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(
 	}
 	auto client_context = FileOpener::TryGetClientContext(opener);
 
-	shared_ptr<AzureContextState> result;
 	if (azure_context_caching && client_context) {
-		string key_path = GetContextKeyPath(opener, path, parsed_url);
+		auto secret_match = LookupSecret(opener, path);
+		string key_path = GetContextKeyPath(secret_match, parsed_url);
 		auto &registered_state = client_context->registered_state;
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
-			auto context_key = GetContextPrefix() + key_path;
-			result = registered_state->Get<AzureContextState>(context_key);
-			if (!result || !result->IsValid()) {
-				result = CreateStorageContext(opener, path, parsed_url);
-				registered_state->Insert(context_key, result);
+			// A client built for another secret (or none) on the same account must not serve this path
+			auto context_key = GetContextPrefix() + key_path + "#" + GetContextCredentialKey(secret_match);
+			auto result = registered_state->Get<AzureContextState>(context_key);
+			if (result && result->IsValid()) {
 				return result;
 			}
+			result = CreateStorageContext(opener, path, parsed_url);
+			result->cache_key = context_key;
+			// Insert keeps an existing entry; an invalid one is normally removed at its query's end already
+			registered_state->Remove(context_key);
+			registered_state->Insert(context_key, result);
+			DUCKDB_LOG_DEBUG(*client_context, StringUtil::Format("azure context cache: %llu entries after adding %s",
+			                                                     CountContextStates(*registered_state), context_key));
+			return result;
 		}
 	}
 
 	return CreateStorageContext(opener, path, parsed_url);
+}
+
+string AzureStorageFileSystem::AsDirectoryPath(const string &path) {
+	return StringUtil::EndsWith(path, "/") ? path : path + "/";
 }
 
 AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> opener) {
@@ -459,6 +529,32 @@ string AzureStorageFileSystem::StripETagQuotes(string etag) {
 		return etag.substr(1, etag.size() - 2);
 	}
 	return etag;
+}
+
+// taken from s3fs.cpp TODO: deduplicate!
+bool AzureStorageFileSystem::MatchGlob(vector<string>::const_iterator key, vector<string>::const_iterator key_end,
+                                       vector<string>::const_iterator pattern,
+                                       vector<string>::const_iterator pattern_end) {
+	while (key != key_end && pattern != pattern_end) {
+		if (*pattern == "**") {
+			if (std::next(pattern) == pattern_end) {
+				return true;
+			}
+			while (key != key_end) {
+				if (MatchGlob(key, key_end, std::next(pattern), pattern_end)) {
+					return true;
+				}
+				key++;
+			}
+			return false;
+		}
+		if (!duckdb::Glob(key->data(), key->length(), pattern->data(), pattern->length())) {
+			return false;
+		}
+		key++;
+		pattern++;
+	}
+	return key == key_end && pattern == pattern_end;
 }
 
 } // namespace duckdb

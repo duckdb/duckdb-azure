@@ -7,6 +7,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -14,6 +15,7 @@
 #include "http_state_policy.hpp"
 #include <unordered_set>
 
+#include <azure/core/credentials/credentials.hpp>
 #include <azure/core/credentials/token_credential_options.hpp>
 #include <azure/core/http/curl_transport.hpp>
 #include <azure/core/resource_identifier.hpp>
@@ -29,6 +31,7 @@
 #include <azure/storage/blobs/blob_service_client.hpp>
 #include <azure/storage/files/datalake/datalake_options.hpp>
 #include <azure/storage/files/datalake/datalake_service_client.hpp>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -193,10 +196,16 @@ ToDfsClientOptions(const Azure::Core::Http::Policies::TransportOptions &transpor
 	return ToClientOptions<Azure::Storage::Files::DataLake::DataLakeClientOptions>(transport_options, opener);
 }
 
+// Token endpoints (IMDS in particular) throttle with 429, which the SDK does not retry by default
+static void AddTokenRetryStatusCodes(Azure::Core::Credentials::TokenCredentialOptions &options) {
+	options.Retry.StatusCodes.insert(Azure::Core::Http::HttpStatusCode::TooManyRequests);
+}
+
 static Azure::Core::Credentials::TokenCredentialOptions
 ToTokenCredentialOptions(const Azure::Core::Http::Policies::TransportOptions &transport_options) {
 	Azure::Core::Credentials::TokenCredentialOptions options;
 	options.Transport = transport_options;
+	AddTokenRetryStatusCodes(options);
 	return options;
 }
 
@@ -356,6 +365,10 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
                                                                          const std::string &proxy_password) {
 	Azure::Core::Http::Policies::TransportOptions transport_options;
 	if (transport_option_type == "default") {
+#if !defined(_WIN32) && !defined(__APPLE__)
+		// The bundled curl can have a build-time CA path absent on the host; search common runtime locations.
+		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
+#else
 		if (!proxy.empty()) {
 			transport_options.HttpProxy = proxy;
 		}
@@ -367,6 +380,7 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
 		if (!proxy_password.empty()) {
 			transport_options.ProxyPassword = proxy_password;
 		}
+#endif
 	} else if (transport_option_type == "curl") {
 		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
 	} else {
@@ -494,6 +508,7 @@ GetManagedIdentityCredential(optional_ptr<FileOpener> opener, const KeyValueSecr
 	using namespace Azure::Identity;
 
 	ManagedIdentityCredentialOptions mi_cred_options;
+	AddTokenRetryStatusCodes(mi_cred_options);
 
 	auto client_id = secret.TryGetValue("client_id");
 	auto object_id = secret.TryGetValue("object_id");
@@ -739,6 +754,36 @@ ConnectToDfsStorageAccount(optional_ptr<FileOpener> opener, const std::string &p
 	auto account_url = "https://" + azure_parsed_url.storage_account_name + '.' + azure_parsed_url.endpoint;
 	auto dfs_options = ToDfsClientOptions(transport_options, opener);
 	return Azure::Storage::Files::DataLake::DataLakeServiceClient(account_url, dfs_options);
+}
+
+AzureAccessToken FetchAzureAccessToken(ClientContext &context, const KeyValueSecret &secret,
+                                       const std::string &token_scope) {
+	ClientContextFileOpener opener(context);
+	auto transport_options = GetTransportOptions(&opener, secret);
+	auto credential = CreateChainedTokenCredential(secret, transport_options);
+
+	Azure::Core::Credentials::TokenRequestContext request_context;
+	request_context.Scopes = {token_scope};
+	try {
+		auto access_token = credential->GetToken(request_context, Azure::Core::Context());
+		auto expires_on = static_cast<std::chrono::system_clock::time_point>(access_token.ExpiresOn);
+		if (access_token.Token.empty()) {
+			throw InvalidConfigurationException("The Azure credential chain returned an empty token for scope '%s'",
+			                                    token_scope);
+		}
+		if (expires_on <= std::chrono::system_clock::now()) {
+			throw InvalidConfigurationException("The Azure credential chain returned an expired token for scope '%s'",
+			                                    token_scope);
+		}
+		AzureAccessToken result;
+		result.token = access_token.Token;
+		result.expiration_epoch_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(expires_on.time_since_epoch()).count();
+		return result;
+	} catch (const Azure::Core::Credentials::AuthenticationException &ex) {
+		throw InvalidConfigurationException("Failed to fetch an Azure access token for scope '%s': %s", token_scope,
+		                                    ex.what());
+	}
 }
 
 } // namespace duckdb

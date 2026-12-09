@@ -101,13 +101,17 @@ protected:
 		throw InternalException("Unexpected CreateStorageContext in metadata cache test");
 	}
 
-	void LoadRemoteFileInfo(AzureFileHandle &handle) override {
+	bool LoadRemoteFileInfo(AzureFileHandle &handle) override {
 		remote_loads++;
-		if (handle.flags.ExclusiveCreate()) {
+		if (WantsExclusiveCreate(handle.flags)) {
+			if (handle.flags.ReturnNullIfExists()) {
+				return false;
+			}
 			throw IOException("ExclusiveCreate specified while file already exists");
 		}
 		auto length = handle.flags.OpenForWriting() && handle.flags.OverwriteExistingFile() ? 0 : remote_length;
 		handle.SetFileInfo(FileType::FILE_TYPE_REGULAR, length, timestamp_t(123), "remote-etag");
+		return true;
 	}
 };
 
@@ -182,14 +186,18 @@ TEST_CASE("Azure metadata prefill respects types and open flags", "[azure_metada
 	SECTION("exclusive create is not bypassed by caller metadata") {
 		info.extended_info->options["type"] = Value("file");
 		info.extended_info->options["etag"] = Value("listing-etag");
-		TestAzureFileHandle handle(fs, info, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE);
+		auto flags =
+		    FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE | FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE;
+		TestAzureFileHandle handle(fs, info, flags);
 		CHECK(!handle.IsRemoteLoaded());
 		REQUIRE_THROWS_WITH(handle.PostConstruct(), Catch::Contains("ExclusiveCreate"));
-		CHECK(fs.remote_loads == 1);
+		TestAzureFileHandle null_if_exists(fs, info, flags | FileFlags::FILE_FLAGS_NULL_IF_EXISTS);
+		CHECK(!null_if_exists.PostConstruct());
+		CHECK(fs.remote_loads == 2);
 	}
-	SECTION("null-if-exists also applies to prefilled metadata") {
+	SECTION("null-if-exists does not reject a successful read open") {
 		TestAzureFileHandle handle(fs, info, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_EXISTS);
-		CHECK(!handle.PostConstruct());
+		REQUIRE(handle.PostConstruct());
 		CHECK(fs.remote_loads == 0);
 	}
 }
@@ -595,14 +603,17 @@ public:
 	std::function<void()> after_properties;
 
 protected:
-	void LoadRemoteFileInfo(AzureFileHandle &handle) override {
-		TestAzureFileSystem::LoadRemoteFileInfo(handle);
+	bool LoadRemoteFileInfo(AzureFileHandle &handle) override {
+		if (!TestAzureFileSystem::LoadRemoteFileInfo(handle)) {
+			return false;
+		}
 		if (after_properties) {
 			auto callback = std::move(after_properties);
 			// A moved-from std::function can remain callable, including with libc++ inline targets.
 			after_properties = nullptr;
 			callback();
 		}
+		return true;
 	}
 };
 
@@ -798,6 +809,21 @@ TEST_CASE("Azure DFS real directories remain directories with either path spelli
 	});
 }
 
+TEST_CASE("Azure DFS directory probes use the directory-scoped secret for shared caching", "[azure_metadata_cache]") {
+	CacheTestContext context;
+	Execute(context.con, "CREATE SECRET s1 (TYPE AZURE, ACCOUNT_NAME 'account', SCOPE 'abfss://container/dir/')");
+	Execute(context.con, "SET enable_http_metadata_cache = true");
+	auto transport = std::make_shared<MetadataPropertiesTransport>();
+	transport->directory = true;
+	MetadataTestDfsFileSystem fs(make_shared_ptr<AzureMetadataCache>(false), transport);
+	for (int i = 0; i < 2; i++) {
+		context.con.context->RunFunctionInTransaction(
+		    [&]() { REQUIRE(fs.DirectoryExists("abfss://container/dir", &context.opener)); });
+		Execute(context.con, "SELECT 1");
+	}
+	CHECK(transport->requests == 1);
+}
+
 class MetadataListingTransport : public MetadataPropertiesTransport {
 public:
 	std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request &request,
@@ -880,13 +906,18 @@ public:
 	bool exists = true;
 	bool directory = false;
 	bool fail_after_mutation = false;
-	std::function<void()> during_head;
+	std::function<void()> before_request;
 	vector<string> listing_names {"file"};
 
 	std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request &request,
 	                                                     const Azure::Core::Context &) override {
 		using Azure::Core::Http::HttpMethod;
 		using Azure::Core::Http::HttpStatusCode;
+		if (before_request) {
+			auto callback = std::move(before_request);
+			before_request = nullptr;
+			callback();
+		}
 		const auto query = request.GetUrl().GetQueryParameters();
 		auto status = HttpStatusCode::Ok;
 		const auto response_length = length;
@@ -895,11 +926,6 @@ public:
 			heads++;
 			if (!exists) {
 				status = HttpStatusCode::NotFound;
-			}
-			if (during_head) {
-				auto callback = std::move(during_head);
-				during_head = nullptr;
-				callback();
 			}
 		} else if (request.GetMethod() == HttpMethod::Get && query.count("comp") && query.at("comp") == "list") {
 			listing_body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults "
@@ -1062,7 +1088,15 @@ TEST_CASE("Azure old listings do not repopulate metadata after a completed rewri
 	}
 }
 
-TEST_CASE("Azure truncate on open rejects properties loaded during the write open", "[azure_metadata_cache]") {
+TEST_CASE("Azure create and truncate reject properties loaded during the write open", "[azure_metadata_cache]") {
+	FileOpenFlags flags;
+	SECTION("truncate an existing file") {
+		flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
+	}
+	SECTION("exclusively create a missing file") {
+		flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE |
+		        FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE | FileFlags::FILE_FLAGS_NULL_IF_EXISTS;
+	}
 	for (bool shared_cache : {false, true}) {
 		for (bool dfs_writer : {false, true}) {
 			for (bool dfs_reader : {false, true}) {
@@ -1083,25 +1117,28 @@ TEST_CASE("Azure truncate on open rejects properties loaded during the write ope
 				const string writer_path = dfs_writer ? "abfss://container/file" : "az://container/file";
 				const string reader_path = dfs_reader ? "abfss://container/file" : "az://container/file";
 				context.con.context->RunFunctionInTransaction([&]() {
-					transport->during_head = [&]() {
+					transport->before_request = [&]() {
 						auto overlapping = reader_fs.OpenFile(reader_path, FileFlags::FILE_FLAGS_READ, &context.opener);
 						REQUIRE(overlapping);
 						REQUIRE(reader_fs.GetFileSize(*overlapping) == 100);
+						if (flags.ExclusiveCreate()) {
+							// Another client removes the old file before the conditional create reaches storage.
+							transport->exists = false;
+						}
 					};
-					auto writer = writer_fs.OpenFile(
-					    writer_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW,
-					    &context.opener);
+					auto writer = writer_fs.OpenFile(writer_path, flags, &context.opener);
 					REQUIRE(writer);
 					REQUIRE(transport->length == 0);
 					CHECK(writer_fs.GetFileSize(*writer) == 0);
 					auto plain = reader_fs.OpenFile(reader_path, FileFlags::FILE_FLAGS_READ, &context.opener);
 					REQUIRE(plain);
 					CHECK(reader_fs.GetFileSize(*plain) == 0);
-					CHECK(transport->heads == 3);
+					const idx_t expected_heads = flags.ExclusiveCreate() ? 2 : 3;
+					CHECK(transport->heads == expected_heads);
 					auto cached = reader_fs.OpenFile(reader_path, FileFlags::FILE_FLAGS_READ, &context.opener);
 					REQUIRE(cached);
 					CHECK(reader_fs.GetFileSize(*cached) == 0);
-					CHECK(transport->heads == 3);
+					CHECK(transport->heads == expected_heads);
 					writer->Close();
 				});
 			}
@@ -1263,7 +1300,7 @@ TEST_CASE("Azure ambiguous mutation failures do not leave stale metadata cached"
 					};
 					if (operation == "truncate") {
 						// Repopulate between the initial write-open invalidation and the failed truncate response.
-						transport->during_head = populate;
+						transport->before_request = populate;
 					} else {
 						populate();
 					}
