@@ -7,7 +7,9 @@ vcpkg_from_github(
     REF "azure-storage-files-datalake_${VERSION}"
     SHA512 fc75e90721938bfb52786d06ea7041e48bc595ca83d49d588fe92a56f256d21b6d07992385e350eab50792f3f8dada4ce079920f9cfaf30b6f110c15f8e49e08
     HEAD_REF main
-    PATCHES list-paths-single-encoding.patch
+    PATCHES
+        list-paths-single-encoding.patch
+        list-paths-optional-fields.patch
 )
 
 file(GLOB_RECURSE unused "${SOURCE_PATH}/cgmanifest.json")

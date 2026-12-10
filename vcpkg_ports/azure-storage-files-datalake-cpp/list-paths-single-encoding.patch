@@ -1,6 +1,6 @@
 DataLakeDirectoryClient::ListPaths: decode the already encoded directory path before the
 request encodes it again (fix from azure-storage-files-datalake-cpp 12.16.0). Drop this
-overlay port once vcpkg.json resolves datalake 12.16.0 or later.
+patch once vcpkg.json resolves datalake 12.16.0 or later.
 
 --- a/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp
 +++ b/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp
