@@ -70,21 +70,20 @@ bool AzureHttpStats::IsEmpty() const {
 
 static std::string BytesToHumanReadableString(idx_t bytes) {
 	static const char *const UNITS[] = {"bytes", "KiB", "MiB", "GiB", "TiB", "PiB"};
-	double size = static_cast<double>(bytes);
-	idx_t unit = 0;
-	if (bytes < 1000) {
-		return std::to_string(bytes) + " bytes";
+	constexpr idx_t MULTIPLIER = 1024;
+	idx_t parts[6] = {};
+	parts[0] = bytes;
+	for (idx_t i = 1; i < 6; i++) {
+		parts[i] = parts[i - 1] / MULTIPLIER;
+		parts[i - 1] %= MULTIPLIER;
 	}
-	size /= 1000.0;
-	unit = 1;
-	while (size >= 1000.0 && unit + 1 < sizeof(UNITS) / sizeof(UNITS[0])) {
-		size /= 1000.0;
-		unit++;
+	for (idx_t i = 5; i >= 1; i--) {
+		if (parts[i]) {
+			auto fractional_part = (parts[i - 1] * 10) / MULTIPLIER;
+			return std::to_string(parts[i]) + "." + std::to_string(fractional_part) + " " + UNITS[i];
+		}
 	}
-	// KB, MB, ... as DuckDB prints them
-	static const char *const SI[] = {"bytes", "KB", "MB", "GB", "TB", "PB"};
-	(void)UNITS;
-	return Format("%.1f %s", size, SI[unit]);
+	return std::to_string(bytes) + " bytes";
 }
 
 static std::string DrawPadded(const std::string &str, idx_t width) {
@@ -204,8 +203,8 @@ static std::string StatusName(int status) {
 	return "INVALID";
 }
 
-static Value HeadersValue(Factory &factory, const std::vector<std::pair<std::string, std::string>> &headers) {
-	auto varchar = factory.ParseType("VARCHAR");
+static Value HeadersValue(Factory &factory, const LogicalType &varchar,
+                          const std::vector<std::pair<std::string, std::string>> &headers) {
 	if (headers.empty()) {
 		return Value::CreateMap(factory, varchar, varchar);
 	}
@@ -217,11 +216,21 @@ static Value HeadersValue(Factory &factory, const std::vector<std::pair<std::str
 	return Value::CreateMap(factory, entries);
 }
 
+void AzureHttpLog::Prepare(Context &context) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (varchar_type) {
+		return;
+	}
+	auto &factory = context.GetFactory();
+	varchar_type = factory.ParseType("VARCHAR");
+	null_type = factory.ParseType("NULL");
+}
+
 void AzureHttpLog::Flush(Context &context) {
 	std::vector<AzureHttpLogRecord> taken;
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (records.empty()) {
+		if (records.empty() || !varchar_type) {
 			return;
 		}
 		taken.swap(records);
@@ -233,7 +242,7 @@ void AzureHttpLog::Flush(Context &context) {
 		request_fields.emplace_back("url", Value::Create(factory, varchar_t(record.url)));
 		request_fields.emplace_back("start_time", Value::Create(factory, timestamp_tz_t {record.start_micros}));
 		request_fields.emplace_back("duration_ms", Value::Create(factory, record.duration_ms));
-		request_fields.emplace_back("headers", HeadersValue(factory, record.request_headers));
+		request_fields.emplace_back("headers", HeadersValue(factory, *varchar_type, record.request_headers));
 
 		std::vector<std::pair<std::string, Value>> top_fields;
 		top_fields.emplace_back("request", Value::CreateStruct(factory, request_fields));
@@ -241,10 +250,10 @@ void AzureHttpLog::Flush(Context &context) {
 			std::vector<std::pair<std::string, Value>> response_fields;
 			response_fields.emplace_back("status", Value::Create(factory, varchar_t(StatusName(record.status))));
 			response_fields.emplace_back("reason", Value::Create(factory, varchar_t(record.reason)));
-			response_fields.emplace_back("headers", HeadersValue(factory, record.response_headers));
+			response_fields.emplace_back("headers", HeadersValue(factory, *varchar_type, record.response_headers));
 			top_fields.emplace_back("response", Value::CreateStruct(factory, response_fields));
 		} else {
-			top_fields.emplace_back("response", Value::CreateNull(factory, factory.ParseType("NULL")));
+			top_fields.emplace_back("response", Value::CreateNull(factory, *null_type));
 		}
 		context.Log(LogLevel::LOG_DEBUG, Value::CreateStruct(factory, top_fields).ToText(), "HTTP");
 	}
@@ -257,8 +266,10 @@ void AzureHttpLog::Flush(Context &context) {
 static const char *const CONNECTION_STATE_KEY = "azure_connection_state";
 
 AzureConnectionState &AzureConnectionState::Get(Context &context) {
-	return context.GetOrCreateState<AzureConnectionState>(CONNECTION_STATE_KEY,
-	                                                      [](Context &) { return new AzureConnectionState(); });
+	auto &state = context.GetOrCreateState<AzureConnectionState>(CONNECTION_STATE_KEY,
+	                                                             [](Context &) { return new AzureConnectionState(); });
+	state.GetHttpLog()->Prepare(context);
+	return state;
 }
 
 std::shared_ptr<AzureStorageContext> AzureConnectionState::FindStorageContext(const std::string &key) {
@@ -267,10 +278,11 @@ std::shared_ptr<AzureStorageContext> AzureConnectionState::FindStorageContext(co
 	return entry == storage_contexts.end() ? nullptr : entry->second;
 }
 
-void AzureConnectionState::AddStorageContext(const std::string &key,
-                                             std::shared_ptr<AzureStorageContext> storage_context) {
+idx_t AzureConnectionState::AddStorageContext(const std::string &key,
+                                              std::shared_ptr<AzureStorageContext> storage_context) {
 	std::lock_guard<std::mutex> guard(lock);
 	storage_contexts[key] = std::move(storage_context);
+	return storage_contexts.size();
 }
 
 std::shared_ptr<AzureHttpStats> AzureConnectionState::EnableHttpStats() {
@@ -290,10 +302,10 @@ void AzureConnectionState::OnQueryEnd(Context &context, std::optional<std::strin
 		ended.swap(storage_contexts);
 		stats = http_stats;
 	}
-	http_log->Flush(context);
 	if (stats) {
 		stats->Reset();
 	}
+	http_log->Flush(context);
 }
 
 void AzureConnectionState::OnProfile(ProfileWriter &writer) {
@@ -592,7 +604,10 @@ AzureStorageFileSystem::GetOrCreateStorageContext(Context &context, const std::s
 				return result;
 			}
 			result = CreateStorageContext(context, path, parsed_url);
-			state.AddStorageContext(context_key, result);
+			auto entries = state.AddStorageContext(context_key, result);
+			context.Log(LogLevel::LOG_DEBUG,
+			            Format("azure context cache: %llu entries after adding %s", entries, context_key.c_str()),
+			            "Azure");
 			return result;
 		}
 	}
