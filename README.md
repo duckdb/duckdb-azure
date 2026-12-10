@@ -188,7 +188,6 @@ This extension is written against the stable C++ API (`duckdb::cxx`, `tools/cpp/
 
 Differences from the previous implementation:
 
-- Exclusive file creation (`NULL_IF_EXISTS`) is not supported. Creating a file that already exists throws an `IOException`.
 - The HTTP user agent does not contain the platform and source id.
 - HTTP log entries are written when the next query-level callback runs, so the log timestamp is the flush time. The `start_time` inside the message is accurate.
 - A path is looked up as a directory first and then as a file, so `Stat` cannot tell up front which one a secret scope refers to.

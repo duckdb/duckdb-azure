@@ -419,9 +419,10 @@ void AzureDfsStorageFileSystem::LoadRemoteFileInfo(AzureFile &file) {
 			          res_props.Value.ETag.ToString());
 			return;
 		}
-		throw IOException(Format("AzureDfsStorageFileSystem will not open file: '%s', ExclusiveCreate specified "
-		                         "while file already exists.",
-		                         afh.path.c_str()));
+		throw FileExistsException(
+		    Format("AzureDfsStorageFileSystem will not open file: '%s', ExclusiveCreate specified "
+		           "while file already exists.",
+		           afh.path.c_str()));
 	}
 
 	try {

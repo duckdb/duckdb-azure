@@ -80,11 +80,15 @@ public:
 	void Add(AzureHttpLogRecord record);
 	//! Writes everything queued to the log of the context
 	void Flush(cxx::Context &context);
+	//! Looks up the types a flush needs, which cannot be looked up once a query has ended
+	void Prepare(cxx::Context &context);
 
 private:
 	static constexpr idx_t MAX_QUEUED = 100000;
 	std::mutex lock;
 	std::vector<AzureHttpLogRecord> records;
+	std::optional<cxx::LogicalType> varchar_type;
+	std::optional<cxx::LogicalType> null_type;
 };
 
 //! A client of a storage account, kept for the duration of a query
@@ -113,7 +117,8 @@ public:
 
 	//! The client under the key, or null if there is none
 	std::shared_ptr<AzureStorageContext> FindStorageContext(const std::string &key);
-	void AddStorageContext(const std::string &key, std::shared_ptr<AzureStorageContext> storage_context);
+	//! Returns how many clients are kept after adding this one
+	idx_t AddStorageContext(const std::string &key, std::shared_ptr<AzureStorageContext> storage_context);
 	//! The statistics, which are included in the profile from now on
 	std::shared_ptr<AzureHttpStats> EnableHttpStats();
 	std::shared_ptr<AzureHttpLog> GetHttpLog() const {
