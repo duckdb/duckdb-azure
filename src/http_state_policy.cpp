@@ -1,15 +1,15 @@
 #include "http_state_policy.hpp"
 #include <azure/core/http/http.hpp>
-#include "duckdb/common/shared_ptr.hpp"
+
 #include <memory>
 #include <string>
 #include <utility>
 
 const static std::string CONTENT_LENGTH = "content-length";
 
-namespace duckdb {
+namespace duckdb_azure {
 
-HttpStatePolicy::HttpStatePolicy(shared_ptr<AzureHTTPState> http_state) : http_state(std::move(http_state)) {
+HttpStatePolicy::HttpStatePolicy(std::shared_ptr<AzureHttpStats> http_state) : http_state(std::move(http_state)) {
 }
 
 std::unique_ptr<Azure::Core::Http::RawResponse>
@@ -65,4 +65,4 @@ std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> HttpStatePolicy::Clone(
 	return std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy>(new HttpStatePolicy(http_state));
 }
 
-} // namespace duckdb
+} // namespace duckdb_azure

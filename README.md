@@ -181,3 +181,13 @@ GEN=ninja VCPKG_TOOLCHAIN_PATH=$PWD/../vcpkg/scripts/buildsystems/vcpkg.cmake ma
 ```
 
 Please also refer to our [Build Guide](https://duckdb.org/dev/building) and [Contribution Guide](https://github.com/duckdb/duckdb/blob/main/CONTRIBUTING.md).
+
+## Stable C++ API
+
+This extension is written against the stable C++ API (`duckdb::cxx`, `tools/cpp/duckdb_cpp.hpp`) and is built as a loadable-only extension. It does not link against DuckDB internals, so the same binary works across DuckDB builds that provide the V2 C API.
+
+Differences from the previous implementation:
+
+- The HTTP user agent does not contain the platform and source id.
+- HTTP log entries are written when the next query-level callback runs, so the log timestamp is the flush time. The `start_time` inside the message is accurate.
+- A path is looked up as a directory first and then as a file, so `Stat` cannot tell up front which one a secret scope refers to.
