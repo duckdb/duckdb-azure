@@ -232,7 +232,7 @@ jobs:
       - name: Test Extension
         shell: bash
         run: |
-          scripts/env_azurite build/release/test/unittest.exe --test-dir . "[sql]"
+          scripts/env_azurite python build/release/test/run.py "*"
 
       - name: Run test data integrity check
         shell: bash
@@ -240,7 +240,7 @@ jobs:
           ls build
           ls build/release
           ./build/release/duckdb.exe -unsigned -c "LOAD './build/release/extension/azure/azure.duckdb_extension'; CREATE PERSISTENT SECRET s1 (TYPE AZURE, CONNECTION_STRING '$AZURE_STORAGE_CONNECTION_STRING')"
-          DUCKDB_AZURE_PERSISTENT_SECRET_AVAILABLE=1 scripts/env_azurite build/release/test/unittest.exe "*test/sql/test_data_integrity.test"
+          DUCKDB_AZURE_PERSISTENT_SECRET_AVAILABLE=1 scripts/env_azurite python build/release/test/unittest.py "*test/sql/test_data_integrity.test"
 
       - name: Azure test server log
         if: always()
