@@ -59,7 +59,7 @@ jobs:
 
       - &ccache
         name: Add ccache
-        uses: hendrikmuhs/ccache-action@main
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae
         with:
           variant: ccache
           key: ${{ github.job }}
