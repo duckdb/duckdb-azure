@@ -32,7 +32,7 @@ if(NOT ${azure-identity-cpp_FOUND}
   message(FATAL_ERROR "Azure SDK not found, did you set up vcpkg correctly?")
 endif()
 
-# The extension is written against the stable C++ API, so it only has a loadable flavor
+# Written against the stable C++ API: loadable flavor only
 build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
 target_link_libraries(
   ${TARGET_NAME}_loadable_extension duckdb_cpp_api_loadable
