@@ -129,7 +129,7 @@ jobs:
           submodules: true
 
       - name: Install Ninja
-        run: brew install ninja
+        run: brew update && brew install ninja
 
       - uses: actions/setup-node@v4
 
