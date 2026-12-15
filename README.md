@@ -151,6 +151,14 @@ The block size can be any positive value up to 4,000 MiB (Azure's per-request li
 | `azure_write_block_size` | `8MiB` | Size of each block for Blob/DFS writes. `0` restores the default. Max 4,000 MiB. Increase to raise the file size ceiling. |
 | `azure_write_staged_blocks_per_commit` | `0` | Blocks staged before an intermediate commit. `0` disables intermediate commits; partial writes are not visible until the file is closed. |
 
+## Reading files that change
+
+A file is read at the version (ETag) it had when it was opened. If it is
+replaced while a query reads it, the next read fails with `ETag on reading file
+'...' changed after it was opened` instead of returning a mix of the old and new
+contents; retry the query to read the new version. As with httpfs, `SET
+unsafe_disable_etag_checks = true;` turns the check off.
+
 ## HTTP statistics
 
 Set `azure_http_stats = true` to include Azure HTTP statistics in `EXPLAIN ANALYZE`.
