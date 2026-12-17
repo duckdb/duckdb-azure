@@ -32,9 +32,8 @@ jobs:
   build:
     name: Build extension
     needs: prepare
-    uses: duckdb/extension-ci-tools/.github/workflows/build.yml@v2.0-cyanoptera
+    uses: duckdb/extension-ci-tools/.github/workflows/build.yml@main
     with:
-      ci_tools_version: &ci_tools_version v2.0-cyanoptera
       groups: |
         main:
           config: extension_config.cmake
@@ -45,10 +44,9 @@ jobs:
   deploy:
     name: Deploy extension
     needs: build
-    uses: duckdb/extension-ci-tools/.github/workflows/deploy.yml@v2.0-cyanoptera
+    uses: duckdb/extension-ci-tools/.github/workflows/deploy.yml@main
     secrets: inherit
     with:
-      ci_tools_version: *ci_tools_version
       duckdb_version: ${{ needs.build.outputs.duckdb_version }}
       duckdb_commit: ${{ needs.build.outputs.duckdb_commit }}
       deploy_extensions: azure
@@ -57,10 +55,10 @@ jobs:
 
   code-quality-check:
     name: Code Quality Check
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@main
     with:
       extension_name: azure
-      ci_tools_version: *ci_tools_version
+      ci_tools_version: main
       # TODO: format_checks += ;tidy
       format_checks: format
       extra_toolchains: "python3"
