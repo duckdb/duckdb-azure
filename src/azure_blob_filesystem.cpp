@@ -3,7 +3,8 @@
 #include "azure_http_state.hpp"
 #include "azure_storage_account_client.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -97,10 +98,7 @@ void AzureBlobStorageFileHandle::Close() {
 
 //////// AzureBlobStorageFileSystem ////////
 unique_ptr<AzureFileHandle> AzureBlobStorageFileSystem::CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-                                                                     optional_ptr<FileOpener> opener) {
-	if (!opener) {
-		throw InternalException("Unsupported(INTERNAL): cannot create an Azure blob Handle without FileOpener");
-	}
+                                                                     Context &context) {
 	if (flags.Compression() != FileCompressionType::UNCOMPRESSED) {
 		throw InternalException("Unsupported(INTERNAL): cannot open an Azure blob in compressed mode");
 	}
@@ -112,7 +110,7 @@ unique_ptr<AzureFileHandle> AzureBlobStorageFileSystem::CreateHandle(const OpenF
 	}
 
 	auto parsed_url = ParseUrl(info.path);
-	auto storage_context = GetOrCreateStorageContext(opener, info.path, parsed_url);
+	auto storage_context = GetOrCreateStorageContext(context, info.path, parsed_url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(parsed_url.container);
 	auto blob_client = container.GetBlockBlobClient(parsed_url.path);
 
@@ -128,19 +126,15 @@ bool AzureBlobStorageFileSystem::CanHandleFile(const string &fpath) {
 	return fpath.rfind(PATH_PREFIX, 0) * fpath.rfind(SHORT_PATH_PREFIX, 0) == 0;
 }
 
-vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(const string &path, FileOpener *opener) {
-	if (opener == nullptr) {
-		throw InternalException("Cannot do Azure storage Glob without FileOpener");
-	}
-
+vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(Context &context, const string &path) {
 	auto azure_url = ParseUrl(path);
-	auto storage_context = GetOrCreateStorageContext(opener, path, azure_url);
+	auto storage_context = GetOrCreateStorageContext(context, path, azure_url);
 
 	// Azure matches on prefix, not glob pattern, so we take a substring until the first wildcard
 	auto first_wildcard_pos = azure_url.path.find_first_of("*[\\");
 	if (first_wildcard_pos == string::npos) {
 		vector<OpenFileInfo> rv;
-		if (FileExists(path, opener)) {
+		if (FileExists(context, path)) {
 			rv.emplace_back(path);
 		}
 		return rv;
@@ -205,16 +199,15 @@ vector<OpenFileInfo> AzureBlobStorageFileSystem::Glob(const string &path, FileOp
 }
 
 // Caller beware -- this is always recursive, performance may be terrible.
-bool AzureBlobStorageFileSystem::ListFilesExtended(const string &path_in,
-                                                   const std::function<void(OpenFileInfo &info)> &callback,
-                                                   optional_ptr<FileOpener> opener) {
+bool AzureBlobStorageFileSystem::ListFilesExtended(Context &context, const string &path_in,
+                                                   const std::function<void(OpenFileInfo &info)> &callback) {
 	if (path_in.find('*') != string::npos) {
 		throw InvalidInputException("ListFiles does not support globs");
 	}
 	// Normalize: to end with '/' so it's a clear dir prefix
 	auto path = AsDirectoryPath(path_in);
 	auto url = ParseUrl(path);
-	auto storage_context = GetOrCreateStorageContext(opener, path, url);
+	auto storage_context = GetOrCreateStorageContext(context, path, url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
 
 	// NOTE: this code fakes dir listings by keeping a small cache of seen directories. Since blob store has no such
@@ -358,19 +351,16 @@ bool AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 	}
 }
 
-bool AzureBlobStorageFileSystem::DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) {
+bool AzureBlobStorageFileSystem::DirectoryExists(Context &context, const string &dirname) {
 	// NOTE: existance of directory makes no sense in Blob -- since the concept isn't present.
 	// That said we fake it -- if glob(dir/*) returns anything at all, say it exists, otherwise not.
 	// If we want to, could add an option to behave in this, way, always return true or even always false.
 	// This mechanism of relying on dir/ is also frequently used to fake dirs in e.g. S3, so it's consistent
 	// with other common practice.
-	if (opener == nullptr) {
-		throw InternalException("Cannot do Azure storage directory test without FileOpener");
-	}
-	// auto handle = OpenFile(dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+	// auto handle = OpenFile(context, dirname, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
 	auto dir_slashed = AsDirectoryPath(dirname);
 	auto dir_url = ParseUrl(dir_slashed);
-	auto storage_context = GetOrCreateStorageContext(opener, dir_slashed, dir_url);
+	auto storage_context = GetOrCreateStorageContext(context, dir_slashed, dir_url);
 	auto container_client = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(dir_url.container);
 
 	Azure::Storage::Blobs::ListBlobsOptions options;
@@ -385,8 +375,8 @@ bool AzureBlobStorageFileSystem::DirectoryExists(const string &dirname, optional
 	return !res.Blobs.empty();
 }
 
-bool AzureBlobStorageFileSystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	auto handle = OpenFile(filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS, opener);
+bool AzureBlobStorageFileSystem::FileExists(Context &context, const string &filename) {
+	auto handle = OpenFile(context, filename, FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
 	if (handle != nullptr) {
 		auto &sfh = handle->Cast<AzureBlobStorageFileHandle>();
 		return sfh.length >= 0; // aka return true; -- avoid optimizers and shenanigans -- deref handle to be sure
@@ -394,9 +384,9 @@ bool AzureBlobStorageFileSystem::FileExists(const string &filename, optional_ptr
 	return false;
 }
 
-void AzureBlobStorageFileSystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
+void AzureBlobStorageFileSystem::RemoveFile(Context &context, const string &filename) {
 	auto url = ParseUrl(filename);
-	auto storage_context = GetOrCreateStorageContext(opener, filename, url);
+	auto storage_context = GetOrCreateStorageContext(context, filename, url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
 	auto blob_client = container.GetBlockBlobClient(url.path);
 	try {
@@ -407,9 +397,9 @@ void AzureBlobStorageFileSystem::RemoveFile(const string &filename, optional_ptr
 	}
 }
 
-bool AzureBlobStorageFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
+bool AzureBlobStorageFileSystem::TryRemoveFile(Context &context, const string &filename) {
 	auto url = ParseUrl(filename);
-	auto storage_context = GetOrCreateStorageContext(opener, filename, url);
+	auto storage_context = GetOrCreateStorageContext(context, filename, url);
 	auto container = storage_context->As<AzureBlobContextState>().GetBlobContainerClient(url.container);
 	auto blob_client = container.GetBlockBlobClient(url.path);
 	return blob_client.DeleteIfExists().Value.Deleted;
@@ -437,12 +427,12 @@ void AzureBlobStorageFileSystem::ReadRange(AzureFileHandle &handle, idx_t file_o
 	}
 }
 
-shared_ptr<AzureContextState> AzureBlobStorageFileSystem::CreateStorageContext(optional_ptr<FileOpener> opener,
-                                                                               const string &path,
+shared_ptr<AzureContextState> AzureBlobStorageFileSystem::CreateStorageContext(Context &context, const string &path,
                                                                                const AzureParsedUrl &parsed_url) {
-	auto azure_options = ParseAzureOptions(opener);
+	auto azure_options = ParseAzureOptions(context);
 
-	return make_shared_ptr<AzureBlobContextState>(ConnectToBlobStorageAccount(opener, path, parsed_url), azure_options);
+	return make_shared_ptr<AzureBlobContextState>(ConnectToBlobStorageAccount(context, path, parsed_url),
+	                                              azure_options);
 }
 
 int64_t AzureBlobStorageFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes) {

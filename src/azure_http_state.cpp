@@ -14,13 +14,12 @@ void AzureHTTPState::Reset() {
 }
 
 shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(ClientContext &context) {
-	return context.registered_state->GetOrCreate<AzureHTTPState>("azure_http_state");
+	return TryGetState(context.GetContext());
 }
 
-shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(optional_ptr<FileOpener> opener) {
-	auto client_context = FileOpener::TryGetClientContext(opener);
-	if (client_context) {
-		return TryGetState(*client_context);
+shared_ptr<AzureHTTPState> AzureHTTPState::TryGetState(Context &context) {
+	if (context.IsClient()) {
+		return context.GetRegisteredState().GetOrCreate<AzureHTTPState>("azure_http_state");
 	}
 	return nullptr;
 }

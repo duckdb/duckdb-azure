@@ -45,9 +45,9 @@ public:
 
 class AzureBlobStorageFileSystem : public AzureStorageFileSystem {
 public:
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
-	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
+	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
+	bool ListFilesExtended(Context &context, const string &directory,
+	                       const std::function<void(OpenFileInfo &info)> &callback) override;
 
 	bool SupportsListFilesExtended() const override {
 		return true;
@@ -55,10 +55,10 @@ public:
 
 	// FS methods
 	bool CanHandleFile(const string &fpath) override;
-	void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override {
+	void CreateDirectory(Context &context, const string &directory) override {
 	}
-	bool DirectoryExists(const string &dirname, optional_ptr<FileOpener> opener) override;
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
+	bool DirectoryExists(Context &context, const string &dirname) override;
+	bool FileExists(Context &context, const string &filename) override;
 	string GetName() const override {
 		return "AzureBlobStorageFileSystem";
 	}
@@ -69,8 +69,8 @@ public:
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	void FileSync(FileHandle &handle) override;
 
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
-	virtual bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
+	void RemoveFile(Context &context, const string &filename) override;
+	virtual bool TryRemoveFile(Context &context, const string &filename) override;
 
 public:
 	static const string SCHEME;
@@ -84,10 +84,9 @@ protected:
 	const string &GetContextPrefix() const override {
 		return PATH_PREFIX;
 	}
-	shared_ptr<AzureContextState> CreateStorageContext(optional_ptr<FileOpener> opener, const string &path,
+	shared_ptr<AzureContextState> CreateStorageContext(Context &context, const string &path,
 	                                                   const AzureParsedUrl &parsed_url) override;
-	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                         optional_ptr<FileOpener> opener) override;
+	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags, Context &context) override;
 
 	void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) override;
 };

@@ -8,7 +8,7 @@ namespace duckdb {
 static void LoadInternal(ExtensionLoader &loader) {
 	// Load filesystem
 	auto &instance = loader.GetDatabaseInstance();
-	auto &fs = instance.GetFileSystem();
+	auto &fs = VirtualFileSystem::Get(instance);
 	fs.RegisterSubSystem(make_uniq<AzureBlobStorageFileSystem>());
 	fs.RegisterSubSystem(make_uniq<AzureDfsStorageFileSystem>());
 
