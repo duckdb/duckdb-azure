@@ -251,7 +251,9 @@ def cases(run, run_unsafe, run_chunked, base, glob):
     # unsafe_disable_etag_checks (httpfs's setting) turns the check off: the read mixes the two versions
     url = base + "unsafe.txt"
     run("write", url, "AAAABBBB")
-    check("unsafe_disable_etag_checks: read mixes versions", run_unsafe("read", url, "CCCCDDDD"), "first=AAAA second=DDDD")
+    check(
+        "unsafe_disable_etag_checks: read mixes versions", run_unsafe("read", url, "CCCCDDDD"), "first=AAAA second=DDDD"
+    )
     return out
 
 
