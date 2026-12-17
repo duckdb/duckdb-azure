@@ -55,8 +55,10 @@ jobs:
 
   code-quality-check:
     name: Code Quality Check
+    needs: prepare
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@main
     with:
+      runners: ${{ needs.prepare.outputs.runners }}
       extension_name: azure
       ci_tools_version: main
       # TODO: format_checks += ;tidy
