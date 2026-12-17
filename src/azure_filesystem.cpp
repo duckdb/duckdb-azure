@@ -33,7 +33,7 @@ void AzureContextState::QueryEnd(ClientContext &context) {
 		return;
 	}
 	// Remove only this entry, not a newer one under the same key
-	auto &registered_state = *context.registered_state;
+	auto &registered_state = context.GetContext().GetRegisteredState();
 	if (registered_state.Get<AzureContextState>(cache_key).get() == this) {
 		registered_state.Remove(cache_key);
 	}
@@ -130,19 +130,18 @@ bool AzureStorageFileSystem::LoadFileInfo(AzureFileHandle &handle) {
 	return true;
 }
 
-unique_ptr<FileHandle> AzureStorageFileSystem::OpenFileExtended(const OpenFileInfo &info, FileOpenFlags flags,
-                                                                optional_ptr<FileOpener> opener) {
-	auto handle = CreateHandle(info, flags, opener);
-	if (handle && opener) {
-		handle->TryAddLogger(*opener);
+unique_ptr<FileHandle> AzureStorageFileSystem::OpenFileExtended(Context &context, const OpenFileInfo &info,
+                                                                FileOpenFlags flags) {
+	auto handle = CreateHandle(info, flags, context);
+	if (handle) {
+		handle->TryAddLogger(context);
 		DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
 	}
 	return std::move(handle);
 }
 
-unique_ptr<FileHandle> AzureStorageFileSystem::OpenFile(const string &path, FileOpenFlags flags,
-                                                        optional_ptr<FileOpener> opener) {
-	return OpenFileExtended(OpenFileInfo(path), flags, opener);
+unique_ptr<FileHandle> AzureStorageFileSystem::OpenFile(Context &context, const string &path, FileOpenFlags flags) {
+	return OpenFileExtended(context, OpenFileInfo(path), flags);
 }
 
 int64_t AzureStorageFileSystem::GetFileSize(FileHandle &handle) {
@@ -300,67 +299,65 @@ static idx_t CountContextStates(RegisteredStateManager &registered_state) {
 	return count;
 }
 
-shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(optional_ptr<FileOpener> opener,
-                                                                                const string &path,
+shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(Context &context, const string &path,
                                                                                 const AzureParsedUrl &parsed_url) {
 	Value value;
 	bool azure_context_caching = true;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_context_caching", value)) {
+	if (context.TryGetCurrentSetting("azure_context_caching", value)) {
 		azure_context_caching = value.GetValue<bool>();
 	}
-	auto client_context = FileOpener::TryGetClientContext(opener);
 
-	if (azure_context_caching && client_context) {
-		auto secret_match = LookupSecret(opener, path);
+	if (azure_context_caching && context.IsClient()) {
+		auto secret_match = LookupSecret(context, path);
 		string key_path = GetContextKeyPath(secret_match, parsed_url);
-		auto &registered_state = client_context->registered_state;
+		auto &registered_state = context.GetRegisteredState();
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
 			// A client built for another secret (or none) on the same account must not serve this path
 			auto context_key = GetContextPrefix() + key_path + "#" + GetContextCredentialKey(secret_match);
-			auto result = registered_state->Get<AzureContextState>(context_key);
+			auto result = registered_state.Get<AzureContextState>(context_key);
 			if (result && result->IsValid()) {
 				return result;
 			}
-			result = CreateStorageContext(opener, path, parsed_url);
+			result = CreateStorageContext(context, path, parsed_url);
 			result->cache_key = context_key;
 			// Insert keeps an existing entry; an invalid one is normally removed at its query's end already
-			registered_state->Remove(context_key);
-			registered_state->Insert(context_key, result);
-			DUCKDB_LOG_DEBUG(*client_context, StringUtil::Format("azure context cache: %llu entries after adding %s",
-			                                                     CountContextStates(*registered_state), context_key));
+			registered_state.Remove(context_key);
+			registered_state.Insert(context_key, result);
+			DUCKDB_LOG_DEBUG(context, StringUtil::Format("azure context cache: %llu entries after adding %s",
+			                                             CountContextStates(registered_state), context_key));
 			return result;
 		}
 	}
 
-	return CreateStorageContext(opener, path, parsed_url);
+	return CreateStorageContext(context, path, parsed_url);
 }
 
 string AzureStorageFileSystem::AsDirectoryPath(const string &path) {
 	return StringUtil::EndsWith(path, "/") ? path : path + "/";
 }
 
-AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> opener) {
+AzureOptions AzureStorageFileSystem::ParseAzureOptions(Context &context) {
 	AzureOptions options;
 
 	Value concurrency_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_transfer_concurrency", concurrency_val)) {
+	if (context.TryGetCurrentSetting("azure_read_transfer_concurrency", concurrency_val)) {
 		options.read_transfer_concurrency = concurrency_val.GetValue<int32_t>();
 	}
 
 	Value chunk_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_transfer_chunk_size", chunk_size_val)) {
+	if (context.TryGetCurrentSetting("azure_read_transfer_chunk_size", chunk_size_val)) {
 		options.read_transfer_chunk_size = chunk_size_val.GetValue<int64_t>();
 	}
 
 	Value buffer_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_buffer_size", buffer_size_val)) {
+	if (context.TryGetCurrentSetting("azure_read_buffer_size", buffer_size_val)) {
 		options.read_buffer_size = buffer_size_val.GetValue<idx_t>();
 	}
 
 	Value write_block_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_write_block_size", write_block_size_val)) {
+	if (context.TryGetCurrentSetting("azure_write_block_size", write_block_size_val)) {
 		auto size = write_block_size_val.GetValue<idx_t>();
 		if (size > AzureOptions::WRITE_BLOCK_SIZE_MAX) {
 			throw InvalidInputException("azure_write_block_size must be at most 4000 MiB");
@@ -369,8 +366,7 @@ AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> 
 	}
 
 	Value write_staged_blocks_per_commit_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_write_staged_blocks_per_commit",
-	                                     write_staged_blocks_per_commit_val)) {
+	if (context.TryGetCurrentSetting("azure_write_staged_blocks_per_commit", write_staged_blocks_per_commit_val)) {
 		options.write_staged_blocks_per_commit = write_staged_blocks_per_commit_val.GetValue<idx_t>();
 	}
 

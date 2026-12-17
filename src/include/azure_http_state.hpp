@@ -1,7 +1,8 @@
 #pragma once
 
 #include "duckdb/common/atomic.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -17,7 +18,7 @@ public:
 	void Reset();
 	//! Helper functions to get the HTTP state
 	static shared_ptr<AzureHTTPState> TryGetState(ClientContext &context);
-	static shared_ptr<AzureHTTPState> TryGetState(optional_ptr<FileOpener> opener);
+	static shared_ptr<AzureHTTPState> TryGetState(Context &context);
 
 	bool IsEmpty() {
 		return head_count == 0 && get_count == 0 && put_count == 0 && post_count == 0 && total_bytes_received == 0 &&

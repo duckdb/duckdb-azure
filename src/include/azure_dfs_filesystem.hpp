@@ -1,7 +1,8 @@
 #pragma once
 
 #include "azure_filesystem.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 
@@ -48,17 +49,17 @@ public:
 
 class AzureDfsStorageFileSystem : public AzureStorageFileSystem {
 public:
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
-	bool ListFilesExtended(const string &path_in, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
+	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
+	bool ListFilesExtended(Context &context, const string &path_in,
+	                       const std::function<void(OpenFileInfo &info)> &callback) override;
 	bool SupportsListFilesExtended() const override {
 		return true;
 	}
 
 	bool CanHandleFile(const string &fpath) override;
-	void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
-	bool DirectoryExists(const string &filename, optional_ptr<FileOpener> opener) override;
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener) override;
+	void CreateDirectory(Context &context, const string &directory) override;
+	bool DirectoryExists(Context &context, const string &filename) override;
+	bool FileExists(Context &context, const string &filename) override;
 	string GetName() const override {
 		return "AzureDfsStorageFileSystem";
 	}
@@ -69,8 +70,8 @@ public:
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	void FileSync(FileHandle &handle) override;
 
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
-	virtual bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
+	void RemoveFile(Context &context, const string &filename) override;
+	virtual bool TryRemoveFile(Context &context, const string &filename) override;
 
 public:
 	static const string SCHEME;
@@ -83,13 +84,12 @@ protected:
 	const string &GetContextPrefix() const override {
 		return PATH_PREFIX;
 	}
-	shared_ptr<AzureContextState> CreateStorageContext(optional_ptr<FileOpener> opener, const string &path,
+	shared_ptr<AzureContextState> CreateStorageContext(Context &context, const string &path,
 	                                                   const AzureParsedUrl &parsed_url) override;
-	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                         optional_ptr<FileOpener> opener) override;
+	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags, Context &context) override;
 	// As CreateHandle, with the secret looked up for secret_path instead of info.path
-	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                         optional_ptr<FileOpener> opener, const string &secret_path);
+	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags, Context &context,
+	                                         const string &secret_path);
 
 	void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) override;
 };
