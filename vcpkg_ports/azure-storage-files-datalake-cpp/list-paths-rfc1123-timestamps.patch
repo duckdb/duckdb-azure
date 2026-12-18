@@ -1,0 +1,65 @@
+diff --git a/sdk/storage/azure-storage-files-datalake/src/private/datalake_utilities.hpp b/sdk/storage/azure-storage-files-datalake/src/private/datalake_utilities.hpp
+--- a/sdk/storage/azure-storage-files-datalake/src/private/datalake_utilities.hpp
++++ b/sdk/storage/azure-storage-files-datalake/src/private/datalake_utilities.hpp
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "azure/storage/files/datalake/datalake_options.hpp"
++#include <algorithm>
+ 
+ #include <azure/core/datetime.hpp>
+ #include <azure/storage/blobs/blob_options.hpp>
+@@ -50,6 +51,17 @@ namespace Azure { namespace Storage { namespace Files { namespace DataLake { namespace _detail {
+       return DateTime(t);
+     }
+ 
++    static DateTime PathTimeToDateTime(const std::string& pathTime)
++    {
++      if (!pathTime.empty() && std::all_of(pathTime.begin(), pathTime.end(), [](char character) {
++            return character >= '0' && character <= '9';
++          }))
++      {
++        return Win32FileTimeToDateTime(std::stoll(pathTime));
++      }
++      return DateTime::Parse(pathTime, DateTime::DateFormat::Rfc1123);
++    }
++
+     /**
+      * @brief Converts a DateTime to Win32 FILETIME.
+      *
+diff --git a/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp b/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp
+--- a/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp
++++ b/sdk/storage/azure-storage-files-datalake/src/datalake_directory_client.cpp
+@@ -311,11 +311,9 @@ namespace Azure { namespace Storage { namespace Files { namespace DataLake {
+       item.ETag = std::move(path.ETag);
+       if (path.CreatedOn.HasValue())
+       {
+-        item.CreatedOn = _detail::Win32FileTimeConverter::Win32FileTimeToDateTime(
+-            std::stoll(path.CreatedOn.Value()));
++        item.CreatedOn = _detail::Win32FileTimeConverter::PathTimeToDateTime(path.CreatedOn.Value());
+       }
+       if (path.ExpiresOn.HasValue() && path.ExpiresOn.Value() != "0")
+       {
+-        item.ExpiresOn = _detail::Win32FileTimeConverter::Win32FileTimeToDateTime(
+-            std::stoll(path.ExpiresOn.Value()));
++        item.ExpiresOn = _detail::Win32FileTimeConverter::PathTimeToDateTime(path.ExpiresOn.Value());
+       }
+       item.EncryptionContext = std::move(path.EncryptionContext);
+diff --git a/sdk/storage/azure-storage-files-datalake/src/datalake_file_system_client.cpp b/sdk/storage/azure-storage-files-datalake/src/datalake_file_system_client.cpp
+--- a/sdk/storage/azure-storage-files-datalake/src/datalake_file_system_client.cpp
++++ b/sdk/storage/azure-storage-files-datalake/src/datalake_file_system_client.cpp
+@@ -308,11 +308,9 @@ namespace Azure { namespace Storage { namespace Files { namespace DataLake {
+       item.ETag = std::move(path.ETag);
+       if (path.CreatedOn.HasValue())
+       {
+-        item.CreatedOn = _detail::Win32FileTimeConverter::Win32FileTimeToDateTime(
+-            std::stoll(path.CreatedOn.Value()));
++        item.CreatedOn = _detail::Win32FileTimeConverter::PathTimeToDateTime(path.CreatedOn.Value());
+       }
+       if (path.ExpiresOn.HasValue() && path.ExpiresOn.Value() != "0")
+       {
+-        item.ExpiresOn = _detail::Win32FileTimeConverter::Win32FileTimeToDateTime(
+-            std::stoll(path.ExpiresOn.Value()));
++        item.ExpiresOn = _detail::Win32FileTimeConverter::PathTimeToDateTime(path.ExpiresOn.Value());
+       }
+       item.EncryptionContext = std::move(path.EncryptionContext);
