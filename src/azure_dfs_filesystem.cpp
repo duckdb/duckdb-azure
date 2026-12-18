@@ -432,8 +432,11 @@ void AzureDfsStorageFileSystem::ReadRange(AzureFileHandle &handle, idx_t file_of
 		options.TransferOptions.InitialChunkSize = afh.options.read_transfer_chunk_size;
 		options.TransferOptions.ChunkSize = afh.options.read_transfer_chunk_size;
 		auto res = afh.file_client.DownloadTo((uint8_t *)buffer_out, buffer_out_len, options);
+		// A file replaced since it was opened must fail the read, not mix two versions into one result
+		ValidateReadVersion(afh, res.Value.Details.ETag);
 
 	} catch (const Azure::Storage::StorageException &e) {
+		ThrowIfReadConditionFailed(afh, e);
 		throw IOException("AzureBlobStorageFileSystem Read to '%s' failed with %s Reason Phrase: %s", afh.path,
 		                  e.ErrorCode, e.ReasonPhrase);
 	}

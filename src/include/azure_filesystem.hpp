@@ -9,6 +9,7 @@
 #include "duckdb/main/client_context_state.hpp"
 
 #include <azure/core/datetime.hpp>
+#include <azure/core/etag.hpp>
 #include <azure/storage/common/storage_common.hpp>
 #include <azure/storage/common/storage_exception.hpp>
 #include <cstdint>
@@ -27,6 +28,8 @@ struct AzureOptions {
 	idx_t read_buffer_size = (idx_t)8 * 1024 * 1024;
 	idx_t write_block_size = WRITE_BLOCK_SIZE_DEFAULT;
 	idx_t write_staged_blocks_per_commit = 0;
+	// Range reads must return the version (ETag) seen at open; off with httpfs's `unsafe_disable_etag_checks`
+	bool validate_etag = true;
 };
 
 class AzureContextState : public ClientContextState {
@@ -162,6 +165,12 @@ protected:
 	static const string EXCLUSIVE_CREATE_TOKEN_KEY;
 	static string NewExclusiveCreateToken();
 	static bool HasExclusiveCreateToken(const Azure::Storage::Metadata &metadata, const string &token);
+	// A range read must return the version seen at open. DownloadTo takes no access conditions; it pins the chunks
+	// after the first to the first one's ETag. So check the ETag it returns against the one seen at open (unless the
+	// handle has none, or httpfs's unsafe_disable_etag_checks is set), and throw if they differ.
+	static void ValidateReadVersion(const AzureFileHandle &handle, const Azure::ETag &response_etag);
+	// Throws the same error if a read failed with 412: the file changed between the chunks of one DownloadTo
+	static void ThrowIfReadConditionFailed(const AzureFileHandle &handle, const Azure::Storage::StorageException &e);
 	static AzureOptions ParseAzureOptions(optional_ptr<FileOpener> opener);
 	// The path with a trailing '/': the spelling of a directory, for listings and secret lookups (see LookupSecret)
 	static string AsDirectoryPath(const string &path);

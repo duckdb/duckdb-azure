@@ -374,7 +374,41 @@ AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> 
 		options.write_staged_blocks_per_commit = write_staged_blocks_per_commit_val.GetValue<idx_t>();
 	}
 
+	// Registered by httpfs; when it is not loaded the setting cannot have been set and the check stays on
+	Value disable_etag_checks_val;
+	if (FileOpener::TryGetCurrentSetting(opener, "unsafe_disable_etag_checks", disable_etag_checks_val)) {
+		options.validate_etag = !disable_etag_checks_val.GetValue<bool>();
+	}
+
 	return options;
+}
+
+static void ThrowReadVersionChanged(const AzureFileHandle &handle, const string &detail) {
+	throw IOException("ETag on reading file '%s' changed after it was opened: %s. For parquet or similar single table "
+	                  "sources, consider retrying the query. You can disable checking etags via `SET "
+	                  "unsafe_disable_etag_checks = true;`",
+	                  handle.path, detail);
+}
+
+void AzureStorageFileSystem::ValidateReadVersion(const AzureFileHandle &handle, const Azure::ETag &response_etag) {
+	if (!handle.options.validate_etag || handle.etag.empty() || !response_etag.HasValue()) {
+		return;
+	}
+	// handle.etag is stored without quotes (StripETagQuotes)
+	auto etag = StripETagQuotes(response_etag.ToString());
+	if (etag != handle.etag) {
+		ThrowReadVersionChanged(handle,
+		                        StringUtil::Format("it was \"%s\" and the server returned \"%s\"", handle.etag, etag));
+	}
+}
+
+void AzureStorageFileSystem::ThrowIfReadConditionFailed(const AzureFileHandle &handle,
+                                                        const Azure::Storage::StorageException &e) {
+	if (int(e.StatusCode) != 412 || !handle.options.validate_etag || handle.etag.empty()) {
+		return;
+	}
+	ThrowReadVersionChanged(
+	    handle, StringUtil::Format("it was \"%s\" and the server rejected a read (%s)", handle.etag, e.ErrorCode));
 }
 
 timestamp_t AzureStorageFileSystem::ToTimestamp(const Azure::DateTime &dt) {
