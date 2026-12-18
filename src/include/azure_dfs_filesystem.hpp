@@ -1,23 +1,21 @@
 #pragma once
 
 #include "azure_filesystem.hpp"
-#include "duckdb/common/file_opener.hpp"
-#include "duckdb/common/shared_ptr.hpp"
-#include "duckdb/common/unique_ptr.hpp"
+#include "azure_parsed_url.hpp"
 
 #include <azure/storage/files/datalake/datalake_file_client.hpp>
 #include <azure/storage/files/datalake/datalake_file_system_client.hpp>
 #include <azure/storage/files/datalake/datalake_service_client.hpp>
 #include <string>
-#include <vector>
 
-namespace duckdb {
+namespace duckdb_azure {
 
-class AzureDfsContextState : public AzureContextState {
+class AzureDfsContextState : public AzureStorageContext {
 public:
 	AzureDfsContextState(Azure::Storage::Files::DataLake::DataLakeServiceClient client, const AzureOptions &options);
 	Azure::Storage::Files::DataLake::DataLakeFileSystemClient
 	GetDfsFileSystemClient(const std::string &file_system_name) const;
+	~AzureDfsContextState() override = default;
 
 private:
 	Azure::Storage::Files::DataLake::DataLakeServiceClient service_client;
@@ -25,73 +23,59 @@ private:
 
 class AzureDfsStorageFileSystem;
 
-class AzureDfsStorageFileHandle : public AzureFileHandle {
+class AzureDfsStorageFile : public AzureFile {
 public:
-	AzureDfsStorageFileHandle(AzureDfsStorageFileSystem &fs, const OpenFileInfo &info, FileOpenFlags flags,
-	                          const AzureOptions &options, Azure::Storage::Files::DataLake::DataLakeFileClient client);
-	~AzureDfsStorageFileHandle() override = default;
+	AzureDfsStorageFile(AzureDfsStorageFileSystem &fs, std::string path, const std::vector<cxx::FileFlags> &flags,
+	                    const AzureOptions &options, Azure::Storage::Files::DataLake::DataLakeFileClient client);
 
-	void StageWriteBuffer();
-	void Sync(bool close = false);
-	void Close() override;
+	void Sync() override {
+		Sync(false);
+	}
+	void Close() override {
+		Sync(true);
+	}
+
+protected:
+	void ReadRange(idx_t file_offset, char *buffer_out, idx_t buffer_out_len) override;
+	void StageWriteBuffer() override;
+
+private:
+	void Sync(bool close);
 
 public:
 	Azure::Storage::Files::DataLake::DataLakeFileClient file_client;
-	duckdb::unique_ptr<data_t[]> write_buffer;
-	idx_t write_buffer_offset = 0;
-	// Bytes sent to Append (staged on server, committed or not): always <= file_offset,
-	// with file_offset - staged_offset == write_buffer_offset.
+	size_t committed_block_count = 0;
 	idx_t staged_offset = 0;
-	uint32_t staged_block_count = 0;
-	uint32_t committed_block_count = 0;
 };
 
 class AzureDfsStorageFileSystem : public AzureStorageFileSystem {
 public:
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
-	bool ListFilesExtended(const string &path_in, const std::function<void(OpenFileInfo &info)> &callback,
-	                       optional_ptr<FileOpener> opener) override;
-	bool SupportsListFilesExtended() const override {
-		return true;
-	}
+	void Register(cxx::Extension &extension) override;
 
-	bool CanHandleFile(const string &fpath) override;
-	void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
-	bool DirectoryExists(const string &filename, optional_ptr<FileOpener> opener) override;
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener) override;
-	string GetName() const override {
-		return "AzureDfsStorageFileSystem";
-	}
+	std::unique_ptr<cxx::VirtualFile> Open(OpenInput &input) override;
+	bool Stat(Info &info, std::string_view path, cxx::FileMetadata &metadata) override;
+	void List(Info &info, std::string_view path, cxx::FileListing &listing) override;
+	void Glob(Info &info, std::string_view pattern, cxx::FileListing &listing) override;
+	void RemoveFile(Info &info, std::string_view path) override;
+	void CreateDirectory(Info &info, std::string_view path) override;
 
-	// From AzureFilesystem
-	bool LoadRemoteFileInfo(AzureFileHandle &handle) override;
-	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
-	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
-	void FileSync(FileHandle &handle) override;
-
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
-	virtual bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener) override;
+	void LoadRemoteFileInfo(AzureFile &file) override;
 
 public:
-	static const string SCHEME;
-	static const string PATH_PREFIX;
-	static const string UNSECURE_SCHEME;
-	static const string UNSECURE_PATH_PREFIX;
+	static const std::string SCHEME;
+	static const std::string UNSECURE_SCHEME;
+
+	static const std::string PATH_PREFIX;
+	static const std::string UNSECURE_PATH_PREFIX;
 
 protected:
-	// From AzureFilesystem
-	const string &GetContextPrefix() const override {
+	//! What a path is. For a file only, the path is looked up as given and a directory is not looked for.
+	bool StatPath(Info &info, std::string_view path, cxx::FileMetadata &metadata, bool files_only);
+	const std::string &GetContextPrefix() const override {
 		return PATH_PREFIX;
 	}
-	shared_ptr<AzureContextState> CreateStorageContext(optional_ptr<FileOpener> opener, const string &path,
-	                                                   const AzureParsedUrl &parsed_url) override;
-	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                         optional_ptr<FileOpener> opener) override;
-	// As CreateHandle, with the secret looked up for secret_path instead of info.path
-	unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                         optional_ptr<FileOpener> opener, const string &secret_path);
-
-	void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) override;
+	std::shared_ptr<AzureStorageContext> CreateStorageContext(cxx::Context &context, const std::string &path,
+	                                                          const AzureParsedUrl &parsed_url) override;
 };
 
-} // namespace duckdb
+} // namespace duckdb_azure

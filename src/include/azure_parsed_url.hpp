@@ -2,7 +2,13 @@
 
 #include <string>
 
-namespace duckdb {
+namespace duckdb_azure {
+
+static constexpr const char *DFS_PATH_PREFIX = "abfss://";
+static constexpr const char *DFS_UNSECURE_PATH_PREFIX = "abfs://";
+static constexpr const char *BLOB_PATH_PREFIX = "azure://";
+static constexpr const char *BLOB_SHORT_PATH_PREFIX = "az://";
+
 struct AzureParsedUrl {
 	const bool is_fully_qualified;
 	const std::string prefix;
@@ -14,4 +20,4 @@ struct AzureParsedUrl {
 
 AzureParsedUrl ParseUrl(const std::string &url);
 
-} // namespace duckdb
+} // namespace duckdb_azure

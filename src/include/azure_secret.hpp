@@ -1,24 +1,13 @@
 #pragma once
 
-#include "azure_extension.hpp"
-#include "duckdb.hpp"
-#include <duckdb/main/secret/secret.hpp>
+#include "duckdb_cpp.hpp"
 
-#include <azure/identity/azure_cli_credential.hpp>
-#include <azure/identity/chained_token_credential.hpp>
-#include <azure/identity/default_azure_credential.hpp>
-#include <azure/identity/environment_credential.hpp>
-#include <azure/identity/managed_identity_credential.hpp>
-#include <azure/storage/blobs.hpp>
-
-namespace duckdb {
-struct CreateSecretInput;
-class CreateSecretFunction;
+namespace duckdb_azure {
 
 struct CreateAzureSecretFunctions {
 public:
-	//! Register all CreateSecretFunctions
-	static void Register(ExtensionLoader &instance);
+	//! Registers the secret type of the extension and its providers
+	static void Register(duckdb::cxx::Extension &extension, duckdb::cxx::Factory &factory);
 };
 
-} // namespace duckdb
+} // namespace duckdb_azure

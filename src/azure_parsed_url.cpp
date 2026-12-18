@@ -1,8 +1,9 @@
 #include "azure_parsed_url.hpp"
-#include "azure_dfs_filesystem.hpp"
-#include "duckdb/common/exception.hpp"
+#include "azure_filesystem.hpp"
 
-namespace duckdb {
+namespace duckdb_azure {
+
+using duckdb::cxx::IOException;
 
 AzureParsedUrl ParseUrl(const std::string &url) {
 	constexpr auto invalid_url_format =
@@ -12,11 +13,10 @@ AzureParsedUrl ParseUrl(const std::string &url) {
 	bool is_fully_qualified;
 	std::string container, storage_account_name, endpoint, prefix, path;
 
-	if (url.rfind("azure://", 0) != 0 && url.rfind("az://", 0) != 0 &&
-	    url.rfind(AzureDfsStorageFileSystem::PATH_PREFIX, 0) != 0 &&
-	    url.rfind(AzureDfsStorageFileSystem::UNSECURE_PATH_PREFIX, 0) != 0) {
-		throw IOException("URL needs to start with azure:// or az:// or %s or %s",
-		                  AzureDfsStorageFileSystem::PATH_PREFIX, AzureDfsStorageFileSystem::UNSECURE_PATH_PREFIX);
+	if (url.rfind("azure://", 0) != 0 && url.rfind("az://", 0) != 0 && url.rfind(DFS_PATH_PREFIX, 0) != 0 &&
+	    url.rfind(DFS_UNSECURE_PATH_PREFIX, 0) != 0) {
+		throw IOException(
+		    Format("URL needs to start with azure:// or az:// or %s or %s", DFS_PATH_PREFIX, DFS_UNSECURE_PATH_PREFIX));
 	}
 	const auto prefix_end_pos = url.find("//") + 2;
 
@@ -27,19 +27,18 @@ AzureParsedUrl ParseUrl(const std::string &url) {
 	const auto slash_pos = url.find('/', prefix_end_pos);
 	const auto at_pos = url.find('@', prefix_end_pos);
 	if (slash_pos == std::string::npos) {
-		throw duckdb::IOException(invalid_url_format, url);
+		throw IOException(Format(invalid_url_format, url.c_str()));
 	}
 
 	if (dot_pos != std::string::npos && dot_pos < slash_pos) {
 		is_fully_qualified = true;
 
-		if ((url.rfind(AzureDfsStorageFileSystem::PATH_PREFIX, 0) == 0 ||
-		     url.rfind(AzureDfsStorageFileSystem::UNSECURE_PATH_PREFIX, 0) == 0) &&
+		if ((url.rfind(DFS_PATH_PREFIX, 0) == 0 || url.rfind(DFS_UNSECURE_PATH_PREFIX, 0) == 0) &&
 		    at_pos != std::string::npos) {
 			// syntax is abfs[s]://<container>@<storage account>.<endpoint>/[<path>]
 			const auto path_slash_pos = url.find('/', prefix_end_pos + 1);
-			if (path_slash_pos == string::npos) {
-				throw IOException(invalid_url_format, url);
+			if (path_slash_pos == std::string::npos) {
+				throw IOException(Format(invalid_url_format, url.c_str()));
 			}
 
 			container = url.substr(prefix_end_pos, at_pos - prefix_end_pos);
@@ -49,12 +48,12 @@ AzureParsedUrl ParseUrl(const std::string &url) {
 		} else {
 			// syntax is (abfs[s]|azure|az)://<storage account>.<endpoint>/<container>/[<path>]
 			const auto container_slash_pos = url.find('/', dot_pos);
-			if (container_slash_pos == string::npos) {
-				throw IOException(invalid_url_format, url);
+			if (container_slash_pos == std::string::npos) {
+				throw IOException(Format(invalid_url_format, url.c_str()));
 			}
 			const auto path_slash_pos = url.find('/', container_slash_pos + 1);
-			if (path_slash_pos == string::npos) {
-				throw IOException(invalid_url_format, url);
+			if (path_slash_pos == std::string::npos) {
+				throw IOException(Format(invalid_url_format, url.c_str()));
 			}
 			storage_account_name = url.substr(prefix_end_pos, dot_pos - prefix_end_pos);
 			endpoint = url.substr(dot_pos + 1, container_slash_pos - dot_pos - 1);
@@ -66,7 +65,7 @@ AzureParsedUrl ParseUrl(const std::string &url) {
 		// Storage account name will be retrieve from the variables or the secret information
 		container = url.substr(prefix_end_pos, slash_pos - prefix_end_pos);
 		if (container.empty()) {
-			throw IOException(invalid_url_format, url);
+			throw IOException(Format(invalid_url_format, url.c_str()));
 		}
 
 		is_fully_qualified = false;
@@ -77,4 +76,4 @@ AzureParsedUrl ParseUrl(const std::string &url) {
 	return {is_fully_qualified, prefix, storage_account_name, endpoint, container, path};
 }
 
-} // namespace duckdb
+} // namespace duckdb_azure

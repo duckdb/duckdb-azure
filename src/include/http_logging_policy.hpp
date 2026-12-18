@@ -1,7 +1,6 @@
 #pragma once
 
-#include "duckdb/common/shared_ptr.hpp"
-#include "duckdb/common/types/timestamp.hpp"
+#include "azure_filesystem.hpp"
 #include <azure/core/context.hpp>
 #include <azure/core/http/http.hpp>
 #include <azure/core/http/policies/policy.hpp>
@@ -10,13 +9,12 @@
 #include <string>
 #include <unordered_set>
 
-namespace duckdb {
+namespace duckdb_azure {
 
-class Logger;
-
+//! Records the requests the SDK makes, to be written to DuckDB's log (see AzureHttpLog)
 class HttpLoggingPolicy : public Azure::Core::Http::Policies::HttpPolicy {
 public:
-	HttpLoggingPolicy(shared_ptr<Logger> logger, std::unordered_set<std::string> redact_query_params,
+	HttpLoggingPolicy(std::shared_ptr<AzureHttpLog> log, std::unordered_set<std::string> redact_query_params,
 	                  std::unordered_set<std::string> redact_headers);
 
 	std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request &request,
@@ -26,12 +24,12 @@ public:
 	std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> Clone() const override;
 
 private:
-	void LogRequest(Azure::Core::Http::Request &request, timestamp_t start_time, timestamp_t end_time,
+	void LogRequest(Azure::Core::Http::Request &request, int64_t start_micros, int64_t end_micros,
 	                const Azure::Core::Http::RawResponse *response) const;
 
-	shared_ptr<Logger> logger;
+	std::shared_ptr<AzureHttpLog> log;
 	std::unordered_set<std::string> redact_query_params;
 	std::unordered_set<std::string> redact_headers;
 };
 
-} // namespace duckdb
+} // namespace duckdb_azure

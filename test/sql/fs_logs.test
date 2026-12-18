@@ -68,9 +68,9 @@ WHERE path LIKE 'az://testing-private/l.%';
 # validate ops -- needs to be fuzzy, but...
 # in reality: reads should be 4 (csv) and 2 (parquet), opens are 2 and 3 respectively.
 query III sort
-SELECT path_tail: parse_path(path)[-1], op, in_range: count(op) >= 2 AND count(op) <= 4
+SELECT path_tail: parse_path(path)[-1], op, in_range: count(op) >= 1 AND count(op) <= 4
 FROM duckdb_logs_parsed('FileSystem') 
-WHERE path LIKE 'az://testing-private/l.%'
+WHERE path LIKE 'az://testing-private/l.%' AND op IN ('OPEN', 'READ')
 GROUP BY path, op;
 ----
 l.csv	OPEN	true

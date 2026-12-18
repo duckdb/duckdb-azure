@@ -112,8 +112,8 @@ jobs:
     name: Azurite tests (MacOS)
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-macos-arm64' || 'macos-latest' }}
     env:
-      VCPKG_TARGET_TRIPLET: x64-osx
-      OSX_BUILD_ARCH: x86_64
+      VCPKG_TARGET_TRIPLET: arm64-osx
+      OSX_BUILD_ARCH: arm64
       GEN: ninja
       VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
       AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:28000/devstoreaccount1;QueueEndpoint=http://127.0.0.1:28001/devstoreaccount1;TableEndpoint=http://127.0.0.1:28002/devstoreaccount1;"
@@ -129,7 +129,7 @@ jobs:
           submodules: true
 
       - name: Install Ninja
-        run: brew install ninja
+        run: brew update && brew install ninja
 
       - uses: actions/setup-node@v4
 
@@ -232,7 +232,7 @@ jobs:
       - name: Test Extension
         shell: bash
         run: |
-          scripts/env_azurite build/release/test/unittest.exe --test-dir . "[sql]"
+          scripts/env_azurite python build/release/test/run.py "*"
 
       - name: Run test data integrity check
         shell: bash
@@ -240,7 +240,7 @@ jobs:
           ls build
           ls build/release
           ./build/release/duckdb.exe -unsigned -c "LOAD './build/release/extension/azure/azure.duckdb_extension'; CREATE PERSISTENT SECRET s1 (TYPE AZURE, CONNECTION_STRING '$AZURE_STORAGE_CONNECTION_STRING')"
-          DUCKDB_AZURE_PERSISTENT_SECRET_AVAILABLE=1 scripts/env_azurite build/release/test/unittest.exe "*test/sql/test_data_integrity.test"
+          DUCKDB_AZURE_PERSISTENT_SECRET_AVAILABLE=1 scripts/env_azurite python build/release/test/unittest.py "*test/sql/test_data_integrity.test"
 
       - name: Azure test server log
         if: always()
