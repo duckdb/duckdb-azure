@@ -50,6 +50,65 @@ std::string GetSettingText(const Context &context, std::string_view name) {
 	return value ? value->ToText() : std::string();
 }
 
+struct EngineIdentity {
+	std::mutex lock;
+	std::string platform;
+	std::string source_id;
+};
+
+static EngineIdentity &GetEngineIdentity() {
+	// Never destroyed: a query on another thread may still build a client while the process exits
+	static auto *identity = new EngineIdentity();
+	return *identity;
+}
+
+static std::string QueryText(Connection &connection, const std::string &sql) {
+	auto result = connection.Execute(sql);
+	auto chunk = result.FetchChunk();
+	if (!chunk || chunk.GetRowCount() == 0) {
+		return std::string();
+	}
+	return chunk.GetVector(0).GetValue(0).ToText();
+}
+
+void InitializeEngineIdentity(Context &context) {
+	std::string platform;
+	std::string source_id;
+	try {
+		auto connection = context.ConnectInTransaction();
+		platform = QueryText(connection, "SELECT platform FROM pragma_platform()");
+		source_id = QueryText(connection, "SELECT source_id FROM pragma_version()");
+	} catch (const std::exception &) { // NOLINT: the user agent then names the version only
+		return;
+	}
+	auto &identity = GetEngineIdentity();
+	std::lock_guard<std::mutex> guard(identity.lock);
+	identity.platform = std::move(platform);
+	identity.source_id = std::move(source_id);
+}
+
+std::string DuckDBUserAgent(const Context &context) {
+	auto &identity = GetEngineIdentity();
+	std::string platform;
+	std::string source_id;
+	{
+		std::lock_guard<std::mutex> guard(identity.lock);
+		platform = identity.platform;
+		source_id = identity.source_id;
+	}
+	auto user_agent = "duckdb/" + LibraryVersion() + "(" + platform + ")";
+	for (auto setting : {"duckdb_api", "custom_user_agent"}) {
+		auto text = GetSettingText(context, setting);
+		if (!text.empty()) {
+			user_agent += " " + text;
+		}
+	}
+	if (!source_id.empty()) {
+		user_agent += " " + source_id;
+	}
+	return user_agent;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // HTTP statistics and log
 //----------------------------------------------------------------------------------------------------------------------
@@ -216,33 +275,25 @@ static Value HeadersValue(Factory &factory, const LogicalType &varchar,
 	return Value::CreateMap(factory, entries);
 }
 
-void AzureHttpLog::Prepare(Context &context) {
-	std::lock_guard<std::mutex> guard(lock);
-	if (varchar_type) {
-		return;
-	}
-	auto &factory = context.GetFactory();
-	varchar_type = factory.ParseType("VARCHAR");
-	null_type = factory.ParseType("NULL");
-}
-
 void AzureHttpLog::Flush(Context &context) {
 	std::vector<AzureHttpLogRecord> taken;
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (records.empty() || !varchar_type) {
+		if (records.empty()) {
 			return;
 		}
 		taken.swap(records);
 	}
 	auto &factory = context.GetFactory();
+	auto varchar_type = factory.ParseType("VARCHAR");
+	auto null_type = factory.ParseType("NULL");
 	for (auto &record : taken) {
 		std::vector<std::pair<std::string, Value>> request_fields;
 		request_fields.emplace_back("type", Value::Create(factory, varchar_t(record.method)));
 		request_fields.emplace_back("url", Value::Create(factory, varchar_t(record.url)));
 		request_fields.emplace_back("start_time", Value::Create(factory, timestamp_tz_t {record.start_micros}));
 		request_fields.emplace_back("duration_ms", Value::Create(factory, record.duration_ms));
-		request_fields.emplace_back("headers", HeadersValue(factory, *varchar_type, record.request_headers));
+		request_fields.emplace_back("headers", HeadersValue(factory, varchar_type, record.request_headers));
 
 		std::vector<std::pair<std::string, Value>> top_fields;
 		top_fields.emplace_back("request", Value::CreateStruct(factory, request_fields));
@@ -250,12 +301,26 @@ void AzureHttpLog::Flush(Context &context) {
 			std::vector<std::pair<std::string, Value>> response_fields;
 			response_fields.emplace_back("status", Value::Create(factory, varchar_t(StatusName(record.status))));
 			response_fields.emplace_back("reason", Value::Create(factory, varchar_t(record.reason)));
-			response_fields.emplace_back("headers", HeadersValue(factory, *varchar_type, record.response_headers));
+			response_fields.emplace_back("headers", HeadersValue(factory, varchar_type, record.response_headers));
 			top_fields.emplace_back("response", Value::CreateStruct(factory, response_fields));
 		} else {
-			top_fields.emplace_back("response", Value::CreateNull(factory, *null_type));
+			top_fields.emplace_back("response", Value::CreateNull(factory, null_type));
 		}
 		context.Log(LogLevel::LOG_DEBUG, Value::CreateStruct(factory, top_fields).ToText(), "HTTP");
+	}
+}
+
+AzureHttpLogScope::AzureHttpLogScope(VirtualFileSystem::Info &info, std::shared_ptr<AzureHttpLog> log_p)
+    : context(info.TryGetContext()), log(std::move(log_p)) {
+}
+
+AzureHttpLogScope::~AzureHttpLogScope() {
+	if (!context || !log) {
+		return;
+	}
+	try {
+		log->Flush(*context);
+	} catch (...) { // NOLINT: a request that cannot be logged does not fail the operation
 	}
 }
 
@@ -266,10 +331,8 @@ void AzureHttpLog::Flush(Context &context) {
 static const char *const CONNECTION_STATE_KEY = "azure_connection_state";
 
 AzureConnectionState &AzureConnectionState::Get(Context &context) {
-	auto &state = context.GetOrCreateState<AzureConnectionState>(CONNECTION_STATE_KEY,
-	                                                             [](Context &) { return new AzureConnectionState(); });
-	state.GetHttpLog()->Prepare(context);
-	return state;
+	return context.GetOrCreateState<AzureConnectionState>(CONNECTION_STATE_KEY,
+	                                                      [](Context &) { return new AzureConnectionState(); });
 }
 
 std::shared_ptr<AzureStorageContext> AzureConnectionState::FindStorageContext(const std::string &key) {
@@ -293,7 +356,7 @@ std::shared_ptr<AzureHttpStats> AzureConnectionState::EnableHttpStats() {
 	return http_stats;
 }
 
-void AzureConnectionState::OnQueryEnd(Context &context, std::optional<std::string_view>) {
+void AzureConnectionState::OnQueryEnd(Context &, std::optional<std::string_view>) {
 	// The clients are made again for the next query: its secrets and settings may be others
 	std::unordered_map<std::string, std::shared_ptr<AzureStorageContext>> ended;
 	std::shared_ptr<AzureHttpStats> stats;
@@ -305,7 +368,6 @@ void AzureConnectionState::OnQueryEnd(Context &context, std::optional<std::strin
 	if (stats) {
 		stats->Reset();
 	}
-	http_log->Flush(context);
 }
 
 void AzureConnectionState::OnProfile(ProfileWriter &writer) {
@@ -349,6 +411,9 @@ AzureFile::AzureFile(AzureStorageFileSystem &fs, std::string path_p, const std::
 		case FileFlags::PARALLEL_ACCESS:
 			parallel_access = true;
 			break;
+		case FileFlags::NULL_IF_NOT_EXISTS:
+			null_if_not_exists = true;
+			break;
 		default:
 			break;
 		}
@@ -359,7 +424,7 @@ void AzureFile::Load() {
 	try {
 		fs.LoadRemoteFileInfo(*this);
 	} catch (const Azure::Storage::StorageException &e) {
-		if (int(e.StatusCode) == 404) {
+		if (int(e.StatusCode) == 404 && null_if_not_exists) {
 			throw FileNotFoundException(Format(
 			    "AzureStorageFileSystem open file '%s' failed with code '%s', Reason Phrase: '%s', Message: '%s'",
 			    path.c_str(), e.ErrorCode.c_str(), e.ReasonPhrase.c_str(),
@@ -582,8 +647,6 @@ std::shared_ptr<AzureStorageContext>
 AzureStorageFileSystem::GetOrCreateStorageContext(Context &context, const std::string &path,
                                                   const AzureParsedUrl &parsed_url) {
 	auto &state = AzureConnectionState::Get(context);
-	// The requests the clients made since the last callback
-	state.GetHttpLog()->Flush(context);
 
 	bool azure_context_caching = true;
 	auto caching_setting = TryGetSetting(context, "azure_context_caching");
@@ -606,8 +669,7 @@ AzureStorageFileSystem::GetOrCreateStorageContext(Context &context, const std::s
 			result = CreateStorageContext(context, path, parsed_url);
 			auto entries = state.AddStorageContext(context_key, result);
 			context.Log(LogLevel::LOG_DEBUG,
-			            Format("azure context cache: %llu entries after adding %s", entries, context_key.c_str()),
-			            "Azure");
+			            Format("azure context cache: %llu entries after adding %s", entries, context_key.c_str()));
 			return result;
 		}
 	}
@@ -754,11 +816,24 @@ static AzureStorageFileSystem &FileSystemOf(VirtualFileSystem::Info &info) {
 	return *info.GetUserData<AzureFileSystemRef>().fs;
 }
 
+//! The log the clients of the connection of a callback record their requests in
+static std::shared_ptr<AzureHttpLog> ConnectionLog(VirtualFileSystem::Info &info) {
+	auto context = info.TryGetContext();
+	if (!context || context->GetScope() != ContextScope::CONNECTION) {
+		return nullptr;
+	}
+	return AzureConnectionState::Get(*context).GetHttpLog();
+}
+
 static std::unique_ptr<VirtualFile> OpenCallback(VirtualFileSystem::OpenInput &input) {
-	return FileSystemOf(input).Open(input);
+	AzureHttpLogScope log_scope(input, ConnectionLog(input));
+	auto file = FileSystemOf(input).Open(input);
+	file->As<AzureFile>().http_log = ConnectionLog(input);
+	return file;
 }
 
 static std::optional<FileMetadata> StatCallback(VirtualFileSystem::Info &info, std::string_view path) {
+	AzureHttpLogScope log_scope(info, ConnectionLog(info));
 	auto metadata = FileMetadata::Create();
 	if (!FileSystemOf(info).Stat(info, path, metadata)) {
 		return std::nullopt;
@@ -767,33 +842,41 @@ static std::optional<FileMetadata> StatCallback(VirtualFileSystem::Info &info, s
 }
 
 static FileListing ListCallback(VirtualFileSystem::Info &info, std::string_view path) {
+	AzureHttpLogScope log_scope(info, ConnectionLog(info));
 	auto listing = FileListing::Create();
 	FileSystemOf(info).List(info, path, listing);
 	return listing;
 }
 
 static FileListing GlobCallback(VirtualFileSystem::Info &info, std::string_view pattern) {
+	AzureHttpLogScope log_scope(info, ConnectionLog(info));
 	auto listing = FileListing::Create();
 	FileSystemOf(info).Glob(info, pattern, listing);
 	return listing;
 }
 
 static void RemoveFileCallback(VirtualFileSystem::Info &info, std::string_view path) {
+	AzureHttpLogScope log_scope(info, ConnectionLog(info));
 	FileSystemOf(info).RemoveFile(info, path);
 }
 
 static void CreateDirectoryCallback(VirtualFileSystem::Info &info, std::string_view path) {
+	AzureHttpLogScope log_scope(info, ConnectionLog(info));
 	FileSystemOf(info).CreateDirectory(info, path);
 }
 
-static idx_t FileReadAtCallback(VirtualFileSystem::Info &, VirtualFile &file, void *buffer, idx_t size,
+static idx_t FileReadAtCallback(VirtualFileSystem::Info &info, VirtualFile &file, void *buffer, idx_t size,
                                 idx_t location) {
-	return file.As<AzureFile>().ReadAt(buffer, size, location);
+	auto &azure_file = file.As<AzureFile>();
+	AzureHttpLogScope log_scope(info, azure_file.http_log);
+	return azure_file.ReadAt(buffer, size, location);
 }
 
-static idx_t FileWriteAtCallback(VirtualFileSystem::Info &, VirtualFile &file, const void *buffer, idx_t size,
+static idx_t FileWriteAtCallback(VirtualFileSystem::Info &info, VirtualFile &file, const void *buffer, idx_t size,
                                  idx_t location) {
-	return file.As<AzureFile>().WriteAt(buffer, size, location);
+	auto &azure_file = file.As<AzureFile>();
+	AzureHttpLogScope log_scope(info, azure_file.http_log);
+	return azure_file.WriteAt(buffer, size, location);
 }
 
 static FileMetadata FileStatCallback(VirtualFileSystem::Info &, VirtualFile &file_p) {
@@ -804,12 +887,16 @@ static FileMetadata FileStatCallback(VirtualFileSystem::Info &, VirtualFile &fil
 	return metadata;
 }
 
-static void FileSyncCallback(VirtualFileSystem::Info &, VirtualFile &file) {
-	file.As<AzureFile>().Sync();
+static void FileSyncCallback(VirtualFileSystem::Info &info, VirtualFile &file) {
+	auto &azure_file = file.As<AzureFile>();
+	AzureHttpLogScope log_scope(info, azure_file.http_log);
+	azure_file.Sync();
 }
 
-static void FileCloseCallback(VirtualFileSystem::Info &, VirtualFile &file) {
-	file.As<AzureFile>().Close();
+static void FileCloseCallback(VirtualFileSystem::Info &info, VirtualFile &file) {
+	auto &azure_file = file.As<AzureFile>();
+	AzureHttpLogScope log_scope(info, azure_file.http_log);
+	azure_file.Close();
 }
 
 void AzureStorageFileSystem::RegisterCallbacks(VirtualFileSystem &vfs, Extension &extension) {

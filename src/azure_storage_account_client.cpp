@@ -187,12 +187,7 @@ static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &tr
 		options.PerOperationPolicies.emplace_back(new HttpStatePolicy(state.EnableHttpStats()));
 	}
 	// Set DuckDB user-agent (per-retry, overrides user-agent after the SDK's built-in telemetry policy)
-	auto user_agent = "duckdb/" + LibraryVersion();
-	auto custom_user_agent = GetSettingText(context, "custom_user_agent");
-	if (!custom_user_agent.empty()) {
-		user_agent += " " + custom_user_agent;
-	}
-	options.PerRetryPolicies.emplace_back(new UserAgentPolicy(user_agent));
+	options.PerRetryPolicies.emplace_back(new UserAgentPolicy(DuckDBUserAgent(context)));
 
 	// Add HTTP logging policy (per-retry, so user-agent is already set above).
 	// Logging follows DuckDB's HTTP log settings by default; azure_http_logging=false disables it.

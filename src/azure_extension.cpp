@@ -134,6 +134,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	auto &factory = context.GetFactory();
 
 	RegisterOptions(extension, factory);
+	duckdb_azure::InitializeEngineIdentity(context);
 
 	// The callbacks of a file system keep it alive for as long as the database
 	std::make_shared<duckdb_azure::AzureBlobStorageFileSystem>()->Register(extension);

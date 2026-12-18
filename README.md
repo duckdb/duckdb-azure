@@ -188,6 +188,5 @@ This extension is written against the stable C++ API (`duckdb::cxx`, `tools/cpp/
 
 Differences from the previous implementation:
 
-- The HTTP user agent does not contain the platform and source id.
-- HTTP log entries are written when the next query-level callback runs, so the log timestamp is the flush time. The `start_time` inside the message is accurate.
+- HTTP log entries are written when the file system callback that made the requests returns, so the log timestamp is the end of that operation. The `start_time` inside the message is accurate.
 - A path is looked up as a directory first and then as a file, so `Stat` cannot tell up front which one a secret scope refers to.

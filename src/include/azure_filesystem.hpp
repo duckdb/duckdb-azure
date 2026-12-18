@@ -46,6 +46,11 @@ std::optional<cxx::Value> TryGetSetting(const cxx::Context &context, std::string
 //! The text of a setting, empty when it is not set
 std::string GetSettingText(const cxx::Context &context, std::string_view name);
 
+//! Looks up the platform and source id of the engine for the user agent, from SQL; once, when the extension loads
+void InitializeEngineIdentity(cxx::Context &context);
+//! The user agent of DuckDB's own requests: version, platform, `duckdb_api`, `custom_user_agent` and source id
+std::string DuckDBUserAgent(const cxx::Context &context);
+
 //! The counters behind `azure_http_stats`
 struct AzureHttpStats {
 	std::atomic<idx_t> head_count {0};
@@ -60,7 +65,7 @@ struct AzureHttpStats {
 	void WriteProfilingInformation(std::ostream &ss) const;
 };
 
-//! One HTTP request the SDK made, kept until a context is at hand to write it to DuckDB's log
+//! One HTTP request the SDK made, kept until the callback that made it writes it to DuckDB's log
 struct AzureHttpLogRecord {
 	std::string method;
 	std::string url;
@@ -73,22 +78,29 @@ struct AzureHttpLogRecord {
 	std::vector<std::pair<std::string, std::string>> response_headers;
 };
 
-//! The requests waiting to be logged. The SDK runs on threads that have no DuckDB context, so the requests are
-//! written to the log from the next callback that has one, or when the query ends.
+//! The requests waiting to be logged. The SDK sends some of them from threads of its own, which have no DuckDB
+//! context, so the callback that made the requests writes them to the log before it returns.
 class AzureHttpLog {
 public:
 	void Add(AzureHttpLogRecord record);
-	//! Writes everything queued to the log of the context
+	//! Writes everything recorded so far to the log of the context
 	void Flush(cxx::Context &context);
-	//! Looks up the types a flush needs, which cannot be looked up once a query has ended
-	void Prepare(cxx::Context &context);
 
 private:
 	static constexpr idx_t MAX_QUEUED = 100000;
 	std::mutex lock;
 	std::vector<AzureHttpLogRecord> records;
-	std::optional<cxx::LogicalType> varchar_type;
-	std::optional<cxx::LogicalType> null_type;
+};
+
+//! Writes the requests of a callback to the log when it returns, also when it throws
+class AzureHttpLogScope {
+public:
+	AzureHttpLogScope(cxx::VirtualFileSystem::Info &info, std::shared_ptr<AzureHttpLog> log);
+	~AzureHttpLogScope();
+
+private:
+	cxx::Context *context;
+	std::shared_ptr<AzureHttpLog> log;
 };
 
 //! A client of a storage account, kept for the duration of a query
@@ -171,6 +183,8 @@ protected:
 public:
 	AzureStorageFileSystem &fs;
 	std::string path;
+	//! Where the requests of the file's client are recorded
+	std::shared_ptr<AzureHttpLog> http_log;
 
 	// Open flags
 	bool read = false;
@@ -179,6 +193,8 @@ public:
 	bool overwrite_existing = false;
 	bool exclusive_create = false;
 	bool parallel_access = false;
+	//! The caller takes a missing file as no file
+	bool null_if_not_exists = false;
 
 	// File info
 	bool is_remote_loaded = false;
